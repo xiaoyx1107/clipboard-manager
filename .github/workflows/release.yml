@@ -1,0 +1,80 @@
+name: Release ClipDeck
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '用于验证打包的版本，例如 v0.1.0-rc.1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clipdeck-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      notarized: ${{ steps.package.outputs.notarized }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package Universal macOS app
+        id: package
+        env:
+          TAG: ${{ inputs.version || github.ref_name }}
+          CLIPDECK_BUILD_NUMBER: ${{ github.run_number }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: Scripts/package-release.sh "$TAG" "$RUNNER_TEMP/clipdeck-assets"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clipdeck-macos
+          path: ${{ runner.temp }}/clipdeck-assets/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clipdeck-macos
+          path: assets
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          NOTARIZED: ${{ needs.build.outputs.notarized }}
+        run: |
+          set -euo pipefail
+          cd assets
+          sha256sum -c SHA256SUMS
+          flags=(--verify-tag --generate-notes)
+          notes='支持 macOS 14 及以上，适用于 Apple 芯片和 Intel Mac。下载 DMG，将 ClipDeck 拖到「应用程序」。也可以下载 ZIP 解压。'
+          if [[ "$TAG" == *-* || "$NOTARIZED" != true ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          if [[ "$NOTARIZED" != true ]]; then
+            notes+=$'\n\n此版本使用临时签名，供测试使用。macOS 可能会拦截打开。'
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "ClipDeck $TAG" --notes "$notes" "${flags[@]}" \
+            "ClipDeck-$TAG-macOS.dmg" "ClipDeck-$TAG-macOS.zip" SHA256SUMS
