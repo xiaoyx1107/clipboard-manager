@@ -1,0 +1,376 @@
+import AppCore
+import AppKit
+import Combine
+import SwiftUI
+
+/// A window spanning the full screen width and flush with the bottom edge of
+/// the screen (above the Dock). Inside it, the visible panel is a rounded,
+/// blurred surface inset a few points from the left, right and top edges.
+/// Captures the frontmost app on show so PasteService knows where to inject ⌘V.
+@MainActor
+public final class PanelController: NSObject, NSWindowDelegate {
+    private let panel: NSPanel
+    private let viewModel: HistoryViewModel
+    private var eventMonitor: Any?
+    private var appearanceSubscription: AnyCancellable?
+
+    weak var searchField: NSSearchField?
+    private var searchEditing: Bool { searchField?.currentEditor() != nil }
+
+    /// Inset of the rounded surface from the window's left, right and top edges.
+    public static let margin: CGFloat = 8
+    public static let cornerRadius: CGFloat = 20
+
+    /// Bumped on every animated show/hide so a stale completion cannot hide
+    /// a panel that was re-opened in the meantime.
+    private var animationToken = 0
+
+    public init(viewModel: HistoryViewModel) {
+        self.viewModel = viewModel
+        panel = HistoryPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 600),
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            backing: .buffered, defer: false
+        )
+        super.init()
+        panel.isFloatingPanel = true
+        // Above the Dock, so the strip really reaches the bottom edge of the
+        // screen instead of stopping above the Dock.
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+        // Transparent window: the rounded surface inside provides the shape,
+        // so the window shadow follows it.
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.delegate = self
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+
+        let root = PanelRootView()
+        root.setHost(NSHostingView(rootView: HistoryView(viewModel: viewModel, panelController: self)))
+        panel.contentView = root
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        appearanceSubscription = viewModel.$panelAppearance.sink { [weak root] appearance in
+            root?.setBackground(appearance)
+        }
+    }
+
+    /// Development aid (benchmark, previews): the never-shown panel carries its
+    /// own copy of the content, which would otherwise report its geometry to the
+    /// same view model. Leaves the panel without content; never for normal runs.
+    func detachContent() {
+        panel.contentView = nil
+    }
+
+    public func toggle() {
+        if panel.isVisible { hide() } else { show() }
+    }
+
+    public func show() {
+        viewModel.targetApp = NSWorkspace.shared.frontmostApplication
+        positionPanel()
+        viewModel.refresh()
+        animationToken += 1
+        let token = animationToken
+        let frame = panel.frame
+
+        // Slide up from below the screen edge.
+        panel.setFrame(
+            NSRect(x: frame.minX, y: frame.minY - frame.height, width: frame.width, height: frame.height),
+            display: false
+        )
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        installEventMonitorIfNeeded()
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.32
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.allowsImplicitAnimation = true
+            panel.animator().setFrame(frame, display: true)
+        }, completionHandler: { [weak self] in
+            // Only pin the exact frame if nothing newer started.
+            MainActor.assumeIsolated {
+                guard let self, self.animationToken == token else { return }
+                self.panel.setFrame(frame, display: false)
+            }
+        })
+        // The search box must not hold the keyboard when the panel opens, or
+        // the arrow keys move its caret instead of the selection. Typing a
+        // character still jumps into it (see handleKey).
+        panel.makeFirstResponder(nil)
+    }
+
+    public func hide() {
+        guard panel.isVisible else { return }
+        animationToken += 1
+        let token = animationToken
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
+        let frame = panel.frame
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.2
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.allowsImplicitAnimation = true
+            panel.animator().setFrame(
+                NSRect(x: frame.minX, y: frame.minY - frame.height, width: frame.width, height: frame.height),
+                display: true
+            )
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.animationToken == token else { return }
+                self.panel.orderOut(nil)
+                self.panel.setFrame(frame, display: false)
+            }
+        })
+    }
+
+    /// Focuses the search box; returns false when it cannot be found or the
+    /// panel is not key.
+    @discardableResult
+    func focusSearchField() -> Bool {
+        guard let searchField, panel.isKeyWindow else { return false }
+        viewModel.searchExpanded = true
+        panel.makeFirstResponder(searchField)
+        // Place the caret at the end so typing continues an existing query.
+        if let editor = searchField.currentEditor() {
+            editor.moveToEndOfLine(nil)
+        }
+        return true
+    }
+
+    func selectCard(_ id: UUID) {
+        if searchEditing { panel.makeFirstResponder(nil) }
+        viewModel.selectedID = id
+    }
+
+    private func positionPanel() {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        // The whole screen, not `visibleFrame`: the visible frame stops above the
+        // Dock, which left a strip of Dock showing under the panel.
+        guard let full = screen?.frame else { return }
+        // Full screen width, 30% of the screen height, flush with the bottom
+        // edge of the screen.
+        let stored = UserDefaults.standard.double(forKey: "panelHeightPercent")
+        let percent = (25...100).contains(stored) ? stored : 30
+        let height = full.height * percent / 100
+        panel.setFrame(NSRect(x: full.minX, y: full.minY, width: full.width, height: height), display: true)
+    }
+
+    // MARK: - Panel input
+
+    private func installEventMonitorIfNeeded() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
+            guard let self else { return event }
+            // Local monitors are always delivered on the main thread.
+            return MainActor.assumeIsolated {
+                guard self.panel.isKeyWindow else { return event }
+                let handled = event.type == .scrollWheel
+                    ? self.viewModel.scrollMetrics.scrollWithGesture(event)
+                    : self.handleKey(event)
+                return handled ? nil : event
+            }
+        }
+    }
+
+    /// Returns true when the event was consumed.
+    private func handleKey(_ event: NSEvent) -> Bool {
+        let vm = viewModel
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let hasOption = flags.contains(.option)
+        let hasShift = flags.contains(.shift)
+        let plainModifiers = flags.subtracting([.shift, .capsLock])
+
+        switch event.keyCode {
+        case 53: // esc: clear the query first, close on the second press
+            if !vm.query.isEmpty {
+                vm.query = ""
+                // The field is being edited, so SwiftUI will not push the empty
+                // string into it; clear the editor directly.
+                if let editor = searchField?.currentEditor() {
+                    editor.string = ""
+                } else {
+                    searchField?.stringValue = ""
+                }
+                vm.refresh()
+            } else {
+                hide()
+            }
+            return true
+        case 36, 76: // return / keypad enter
+            if hasShift { vm.addSelectedToStack() } else { vm.pasteSelected(plainText: hasOption) { [weak self] in self?.hide() } }
+            return true
+        case 126 where plainModifiers == .command: vm.selectFirst(); return true
+        case 125 where plainModifiers == .command: vm.selectLast(); return true
+        case 125 where searchEditing: panel.makeFirstResponder(nil); return true
+        case 125, 126: return true // The history has one row.
+        case 115: vm.selectFirst(); return true                         // Home, fn+←
+        case 119: vm.selectLast(); return true                          // End, fn+→
+        case 116: vm.moveSelection(byPage: -1); return true             // Page Up, fn+↑
+        case 121: vm.moveSelection(byPage: 1); return true              // Page Down, fn+↓
+        default:
+            break
+        }
+
+        // While typing a query, text editing keys belong to the field (← →,
+        // space, delete), except ⌘ shortcuts and leaving the field.
+        if searchEditing {
+            switch (event.keyCode, plainModifiers) {
+            case (48, _): // Tab: leave the search field
+                panel.makeFirstResponder(nil)
+                return true
+            case (0, .command): // ⌘A: select all items, not the query text
+                vm.selectAllOrNone()
+                return true
+            default:
+                guard plainModifiers == .command || plainModifiers == [.command, .shift] else { return false }
+                return handleCommandKey(keyCode: event.keyCode, shift: hasShift)
+            }
+        }
+
+        switch event.keyCode {
+        case 123: vm.moveSelection(by: -1); return true // ←
+        case 124: vm.moveSelection(by: 1); return true  // →
+        case 49 where plainModifiers.isEmpty:
+            if hasShift { vm.toggleMultiSelect() } else { vm.editSelected() }
+            return true
+        case 48: focusSearchField(); return true // Tab: back to search
+        default:
+            // Typing a plain character outside the search box jumps into it,
+            // then the event is delivered to the field normally. Covers IME
+            // composition too, where `characters` is empty. Function keys are
+            // left alone: they are not text.
+            if plainModifiers.isEmpty, !Self.nonTextKeyCodes.contains(event.keyCode),
+               focusSearchField() {
+                return false
+            }
+            return handleCommandKey(keyCode: event.keyCode, shift: hasShift)
+        }
+    }
+
+    /// Keys that must never start a search: arrows, Home/End/Page Up/Page Down,
+    /// forward delete, help, fn and F1–F15.
+    private static let nonTextKeyCodes: Set<UInt16> = [
+        114, 115, 116, 117, 119, 121, 123, 124, 125, 126, 127,
+        63, 96, 97, 98, 99, 100, 101, 103, 105, 106, 107, 109, 111, 113, 118, 120, 122,
+    ]
+
+    private func handleCommandKey(keyCode: UInt16, shift: Bool) -> Bool {
+        let vm = viewModel
+        switch keyCode {
+        case 11, 2: vm.togglePinSelected(); return true            // ⌘B / ⌘D
+        case 14: vm.editSelected(); return true                    // ⌘E
+        case 45: vm.requestNewTextItem(); return true              // ⌘N
+        case 8 where shift: vm.copySelected(plainText: true); return true // ⌘⇧C
+        case 8: vm.copySelected(plainText: false); return true     // ⌘C
+        case 32: vm.clearStack(); return true                      // ⌘U
+        case 3: focusSearchField(); return true                    // ⌘F
+        case 46: vm.toggleRecording(); return true                  // ⌘M
+        case 51, 117: vm.deleteSelected(); return true              // ⌫ / ⌦ (any modifiers)
+        default: return false
+        }
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        hide()
+    }
+}
+
+private final class HistoryPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+/// Transparent root view: lays out the rounded surface and the SwiftUI content
+/// inset from the left, right and top, flush with the bottom edge.
+private final class PanelRootView: NSView {
+    private let surface = PanelSurfaceView()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        addSubview(surface)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var isOpaque: Bool { false }
+
+    func setBackground(_ appearance: PanelAppearance) {
+        surface.setBackground(appearance)
+    }
+
+    func setHost(_ host: NSView) {
+        addSubview(host)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let frame = NSRect(
+            x: PanelController.margin,
+            y: 0,
+            width: bounds.width - PanelController.margin * 2,
+            height: bounds.height - PanelController.margin
+        )
+        subviews.forEach { $0.frame = frame }
+    }
+}
+
+/// The visible panel: a behind-window blur plus a theme tint, clipped to a
+/// rounded rectangle.
+private final class PanelSurfaceView: NSView {
+    private let effect = NSVisualEffectView()
+    private let tint = NSView()
+    private var tintColor: NSColor?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = PanelController.cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        effect.material = .popover
+        effect.blendingMode = .behindWindow
+        // Non-activating panels may not count as "active"; keep the strong look.
+        effect.state = .active
+        addSubview(effect)
+
+        tint.wantsLayer = true
+        addSubview(tint)
+        updateTint()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func setBackground(_ appearance: PanelAppearance) {
+        tintColor = appearance.color
+        alphaValue = 1 - appearance.transparency
+        updateTint()
+    }
+
+    override func layout() {
+        super.layout()
+        effect.frame = bounds
+        tint.frame = bounds
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateTint()
+    }
+
+    private func updateTint() {
+        let colour = tintColor ?? PanelAppearance.systemTint
+        var resolved: CGColor?
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = colour.usingColorSpace(.deviceRGB)?.withAlphaComponent(0.9).cgColor
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint.layer?.backgroundColor = resolved
+        CATransaction.commit()
+    }
+}
