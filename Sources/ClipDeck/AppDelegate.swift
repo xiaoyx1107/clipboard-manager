@@ -59,11 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "rectangle.on.rectangle.angled",
-                                     accessibilityDescription: "ClipDeck")
         item.button?.toolTip = "ClipDeck"
-        item.menu = makeMenu()
         statusItem = item
+        item.menu = makeMenu()
     }
 
     private func makeMenu() -> NSMenu {
@@ -93,10 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updatePauseMenu(_ paused: Bool) {
         pauseMenuItem?.title = paused ? "恢复记录" : "暂停记录"
         pauseMenuItem?.state = paused ? .on : .off
-        statusItem?.button?.image = NSImage(
-            systemSymbolName: paused ? "pause.circle" : "rectangle.on.rectangle.angled",
-            accessibilityDescription: "ClipDeck"
-        )
+        statusItem?.button?.image = paused ? MenuBarIcon.paused : MenuBarIcon.recording
     }
 
     // MARK: - Actions
