@@ -20,6 +20,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/ClipDeck"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 if [[ -n "${CLIPDECK_VERSION:-}" ]]; then
     plutil -replace CFBundleShortVersionString -string "$CLIPDECK_VERSION" "$APP/Contents/Info.plist"
 fi
