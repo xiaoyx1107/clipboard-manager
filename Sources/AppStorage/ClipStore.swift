@@ -1,3 +1,4 @@
+import AppKit
 import CoreData
 import Foundation
 
@@ -215,11 +216,22 @@ public final class ClipStore {
     }
 
     public func fullText(for item: ClipItemDTO) -> String? {
-        if let object = fetchObject(id: item.id), let text = object.value(forKey: "plainText") as? String {
+        if let object = fetchObject(id: item.id),
+           let text = object.value(forKey: "plainText") as? String,
+           item.type != .richText || !text.isEmpty {
             return text
         }
-        if let data = payloadData(for: item), item.type == .text || item.type == .link || item.type == .richText {
-            return String(data: data, encoding: .utf8)
+        if let data = payloadData(for: item) {
+            switch item.type {
+            case .richText where item.payloadUTI == "public.rtf":
+                if let text = NSAttributedString(rtf: data, documentAttributes: nil)?.string, !text.isEmpty {
+                    return text
+                }
+            case .text, .link, .richText:
+                return String(data: data, encoding: .utf8)
+            default:
+                break
+            }
         }
         return item.previewText.isEmpty ? nil : item.previewText
     }
