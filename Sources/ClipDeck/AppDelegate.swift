@@ -26,9 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             viewModel.monitor.start()
             viewModel.applyHistoryCap()
 
-            // Repair the FTS index shortly after launch if it drifted from CoreData.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                viewModel.store.rebuildSearchIndex()
+            Task {
+                if await store.repairSearchIndex(), !viewModel.query.isEmpty {
+                    viewModel.refresh()
+                }
             }
 
             viewModel.editHandler = { [weak self] item in self?.editor?.show(item: item) }

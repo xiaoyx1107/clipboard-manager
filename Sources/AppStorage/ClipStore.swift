@@ -9,6 +9,7 @@ import Foundation
 public final class ClipStore {
     public let stack: CoreDataStack
     public let searchIndex: SearchIndex
+    private var isRepairingSearchIndex = false
 
     /// Payloads larger than this are written to disk even when inline storage is possible.
     public static let inlineTextLimit = 64 * 1024
@@ -117,40 +118,53 @@ public final class ClipStore {
 
     public func recent(limit: Int = 100, type: ClipContentType? = nil,
                        sourceBundleID: String? = nil, sort: ClipSort = .recentlyUsed) -> [ClipItemDTO] {
+        let request = historyRequest(type: type, sourceBundleID: sourceBundleID, sort: sort)
+        request.fetchLimit = limit
+        return ((try? context.fetch(request)) ?? []).map(CoreDataStack.dto(from:))
+    }
+
+    /// Apply metadata filters and the selected order before limiting the results.
+    public func search(_ query: String, type: ClipContentType? = nil,
+                       sourceBundleID: String? = nil, sort: ClipSort = .recentlyUsed, limit: Int = 100) -> [ClipItemDTO] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return recent(limit: limit, type: type, sourceBundleID: sourceBundleID, sort: sort) }
+        guard limit > 0 else { return [] }
+        let ids = searchIndex.search(trimmed, limit: nil)
+        guard !ids.isEmpty else { return [] }
+
+        let request = historyRequest(type: type, sourceBundleID: sourceBundleID, sort: sort)
+        let batchSize = 500
+        if ids.count <= batchSize {
+            let matches = NSPredicate(format: "id IN %@", ids as NSArray)
+            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [request.predicate, matches].compactMap { $0 })
+            request.fetchLimit = limit
+            return ((try? context.fetch(request)) ?? []).map(CoreDataStack.dto(from:))
+        }
+
+        // Scan in display order so wide matches only need the first few pages.
+        let matchingIDs = Set(ids)
+        request.fetchLimit = batchSize
+        var result: [ClipItemDTO] = []
+        while let page = try? context.fetch(request), !page.isEmpty {
+            for object in page {
+                guard let id = object.value(forKey: "id") as? UUID, matchingIDs.contains(id) else { continue }
+                result.append(CoreDataStack.dto(from: object))
+                if result.count == limit { return result }
+            }
+            if page.count < batchSize { break }
+            request.fetchOffset += page.count
+        }
+        return result
+    }
+
+    private func historyRequest(type: ClipContentType?, sourceBundleID: String?, sort: ClipSort) -> NSFetchRequest<NSManagedObject> {
         let request = NSFetchRequest<NSManagedObject>(entityName: "ClipItem")
         var predicates: [NSPredicate] = []
         if let type { predicates.append(NSPredicate(format: "type == %@", type.rawValue)) }
         if let sourceBundleID { predicates.append(NSPredicate(format: "sourceApp.bundleID == %@", sourceBundleID)) }
         request.predicate = predicates.isEmpty ? nil : NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
-        request.sortDescriptors = [sort.sortDescriptor]
-        request.fetchLimit = limit
-        return ((try? context.fetch(request)) ?? []).map(CoreDataStack.dto(from:))
-    }
-
-    /// Full-text search, then client-side filters (FTS rows carry no metadata).
-    public func search(_ query: String, type: ClipContentType? = nil,
-                       sourceBundleID: String? = nil, sort: ClipSort = .recentlyUsed, limit: Int = 100) -> [ClipItemDTO] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return recent(limit: limit, type: type, sourceBundleID: sourceBundleID, sort: sort) }
-        let ids = searchIndex.search(trimmed, limit: max(limit, 200))
-        var result: [ClipItemDTO] = []
-        result.reserveCapacity(ids.count)
-        for id in ids {
-            guard let dto = item(id: id) else { continue }
-            if let type, dto.type != type { continue }
-            if let sourceBundleID, dto.sourceBundleID != sourceBundleID { continue }
-            result.append(dto)
-            if result.count >= limit { break }
-        }
-        return Self.sort(result, by: sort)
-    }
-
-    private static func sort(_ items: [ClipItemDTO], by sort: ClipSort) -> [ClipItemDTO] {
-        switch sort {
-        case .recentlyUsed: return items.sorted { $0.lastUsedAt > $1.lastUsedAt }
-        case .recentlyCreated: return items.sorted { $0.createdAt > $1.createdAt }
-        case .mostUsed: return items.sorted { $0.useCount > $1.useCount }
-        }
+        request.sortDescriptors = [sort.sortDescriptor, NSSortDescriptor(key: "id", ascending: true)]
+        return request
     }
 
     public func sourceApps() -> [SourceAppDTO] {
@@ -375,11 +389,43 @@ public final class ClipStore {
 
     // MARK: - Reindex
 
-    public func rebuildSearchIndex() {
-        searchIndex.clear()
-        let request = NSFetchRequest<NSManagedObject>(entityName: "ClipItem")
-        guard let all = try? context.fetch(request) else { return }
-        for object in all { index(object: object) }
+    @discardableResult
+    public func repairSearchIndex() async -> Bool {
+        guard !isRepairingSearchIndex else { return false }
+        isRepairingSearchIndex = true
+        defer { isRepairingSearchIndex = false }
+
+        let background = stack.container.newBackgroundContext()
+        let searchIndex = searchIndex
+        let changed = try? await background.perform {
+            try background.setQueryGenerationFrom(.current)
+            defer { try? background.setQueryGenerationFrom(nil) }
+            let request = NSFetchRequest<NSManagedObject>(entityName: "ClipItem")
+            request.fetchBatchSize = 500
+            request.relationshipKeyPathsForPrefetching = ["sourceApp"]
+            var expected: [UUID: SearchIndex.Entry] = [:]
+            for object in try background.fetch(request) {
+                guard let id = object.value(forKey: "id") as? UUID else { continue }
+                expected[id] = Self.indexEntry(for: object)
+            }
+            return try searchIndex.itemsNeedingRepair(expected: expected)
+        }
+        guard let changed, !changed.isEmpty, !Task.isCancelled else { return false }
+
+        var deadline = ContinuousClock.now + .milliseconds(5)
+        for id in changed {
+            // The background snapshot may predate a copy, edit, or delete.
+            if let object = fetchObject(id: id) {
+                index(object: object)
+            } else {
+                searchIndex.delete(itemID: id)
+            }
+            if ContinuousClock.now >= deadline {
+                do { try await Task.sleep(for: .milliseconds(2)) } catch { return false }
+                deadline = ContinuousClock.now + .milliseconds(5)
+            }
+        }
+        return true
     }
 
     // MARK: - Internals
@@ -416,10 +462,15 @@ public final class ClipStore {
 
     private func index(object: NSManagedObject) {
         guard let id = object.value(forKey: "id") as? UUID else { return }
+        let entry = Self.indexEntry(for: object)
+        searchIndex.upsert(itemID: id, text: entry.text, app: entry.app)
+    }
+
+    private nonisolated static func indexEntry(for object: NSManagedObject) -> SearchIndex.Entry {
         let text = [object.value(forKey: "plainText") as? String,
                     object.value(forKey: "previewText") as? String]
             .compactMap { $0 }.joined(separator: "\n")
         let app = (object.value(forKey: "sourceApp") as? NSManagedObject)?.value(forKey: "displayName") as? String ?? ""
-        searchIndex.upsert(itemID: id, text: text, app: app)
+        return SearchIndex.Entry(text: text, app: app)
     }
 }
