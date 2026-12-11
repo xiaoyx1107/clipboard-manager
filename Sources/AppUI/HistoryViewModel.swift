@@ -3,6 +3,7 @@ import AppKit
 import AppStorage
 import Combine
 import Foundation
+import ImageIO
 
 /// View model behind the history panel. Owns the storage/core services and
 /// exposes every keyboard-driven action in one place.
@@ -37,10 +38,10 @@ public final class HistoryViewModel: ObservableObject {
     private var fileIconSlots: [UUID: MediaSlot] = [:]
     private var sourceIconSlots: [String: MediaSlot] = [:]
     private let emptySlot = MediaSlot()
-    private let decoder = ThumbnailDecoder()
-    /// Card images are shown at 232 pt; this keeps them crisp on 2x displays
-    /// at a quarter of the memory of a larger render.
-    static let thumbnailMaxSide: CGFloat = 360
+    private typealias ThumbnailRequest = (id: UUID, path: String)
+    private var pendingThumbnails: [UUID: String] = [:]
+    private var preferredThumbnails: [ThumbnailRequest] = []
+    private var activeThumbnails = 0
 
     /// Full cards that fit in the strip; Page Up/Down move this many cards.
     var visibleCards = 1
@@ -116,39 +117,66 @@ public final class HistoryViewModel: ObservableObject {
     private func pruneSlots() {
         let ids = Set(items.map(\.id))
         thumbnailSlots = thumbnailSlots.filter { ids.contains($0.key) }
+        pendingThumbnails = pendingThumbnails.filter { ids.contains($0.key) }
+        preferredThumbnails.removeAll { !ids.contains($0.id) }
         fileIconSlots = fileIconSlots.filter { ids.contains($0.key) }
     }
 
-    /// Loads an image thumbnail off the main thread into the card's own slot.
-    /// Cards are never re-rendered by anything larger than themselves.
-    public func loadThumbnail(for item: ClipItemDTO) async {
+    func requestThumbnail(for item: ClipItemDTO) {
         guard item.type == .image, let path = item.payloadPath else { return }
-        let slot = thumbnailSlot(for: item.id)
-        guard slot.image == nil, !slot.isLoading, !slot.failed else { return }
-        slot.isLoading = true
-        let image = await decoder.thumbnail(atPath: path, maxSide: Self.thumbnailMaxSide)
-        if let image { slot.image = image } else { slot.failed = true }
+        pendingThumbnails[item.id] = path
+        startThumbnails()
     }
 
-    nonisolated static func downscaled(_ image: NSImage, maxSide: CGFloat) -> NSImage {
-        let source = image.size
-        let longest = max(source.width, source.height)
-        guard longest > maxSide, longest > 0, source.width > 0, source.height > 0 else { return image }
-        let ratio = maxSide / longest
-        let target = NSSize(width: (source.width * ratio).rounded(), height: (source.height * ratio).rounded())
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Int(target.width * 2), pixelsHigh: Int(target.height * 2),
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ) else { return image }
-        rep.size = target
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        image.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1)
-        NSGraphicsContext.restoreGraphicsState()
-        let result = NSImage(size: target)
-        result.addRepresentation(rep)
-        return result
+    func cancelThumbnailRequest(for id: UUID) {
+        pendingThumbnails.removeValue(forKey: id)
+    }
+
+    /// Replace the previous lookahead so a jump or direction change gets priority.
+    func prefetchThumbnails(near index: Int, direction: Int) {
+        preferredThumbnails = [0, 1, 2, 3, 4, 5, 6, -1, -2, -3].compactMap { offset in
+            let neighbor = index + offset * direction
+            guard items.indices.contains(neighbor) else { return nil }
+            let item = items[neighbor]
+            guard item.type == .image, let path = item.payloadPath else { return nil }
+            return (item.id, path)
+        }
+        startThumbnails()
+    }
+
+    private func startThumbnails() {
+        while activeThumbnails < 2 {
+            let request: ThumbnailRequest
+            if !preferredThumbnails.isEmpty {
+                request = preferredThumbnails.removeFirst()
+            } else if let pending = pendingThumbnails.first {
+                request = (pending.key, pending.value)
+            } else {
+                return
+            }
+            pendingThumbnails.removeValue(forKey: request.id)
+            let slot = thumbnailSlot(for: request.id)
+            guard slot.image == nil, !slot.isLoading, !slot.failed else { continue }
+            slot.isLoading = true
+            activeThumbnails += 1
+            Task { [weak self] in
+                let image = await Task.detached(priority: .userInitiated) {
+                    ThumbnailDecoder.thumbnail(atPath: request.path)
+                }.value
+                guard let self else { return }
+                self.activeThumbnails -= 1
+                if self.thumbnailSlots[request.id] === slot {
+                    if let image {
+                        let size = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+                        slot.image = NSImage(cgImage: image, size: size)
+                    } else {
+                        slot.failed = true
+                    }
+                    slot.isLoading = false
+                }
+                self.startThumbnails()
+            }
+        }
     }
 
     /// Loads the Finder icon for a file item off the main thread.
@@ -547,12 +575,17 @@ final class ScrollMetrics {
     }
 }
 
-/// Decodes and shrinks images one at a time off the main thread, so a row of
-/// screenshots cannot take every core away from a scroll animation.
-private actor ThumbnailDecoder {
-    func thumbnail(atPath path: String, maxSide: CGFloat) -> NSImage? {
-        guard let data = FileManager.default.contents(atPath: path),
-              let full = NSImage(data: data) else { return nil }
-        return HistoryViewModel.downscaled(full, maxSide: maxSide)
+private enum ThumbnailDecoder {
+    static func thumbnail(atPath path: String) -> CGImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, sourceOptions) else { return nil }
+        // The largest preview is 186 pt wide; 384 pixels covers Retina.
+        let options: CFDictionary = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 384,
+        ] as CFDictionary
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
     }
 }

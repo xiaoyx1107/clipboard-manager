@@ -20,28 +20,9 @@ struct ItemCardView: View {
     static let headerHeight: CGFloat = 48
     static let padding: CGFloat = 12
 
-    /// Images fill the whole card, so the labels go white over a scrim.
-    private var isFullBleedImage: Bool { item.type == .image && thumbnail.image != nil }
-
-    private var primaryText: Color { isFullBleedImage ? .white : .primary }
-    private var secondaryText: Color { isFullBleedImage ? Color.white.opacity(0.72) : Color.secondary }
-
     var body: some View {
         ZStack(alignment: .topTrailing) {
             CardBackdrop(headerHeight: Self.headerHeight)
-
-            if isFullBleedImage, let image = thumbnail.image {
-                GeometryReader { geometry in
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .clipped()
-                }
-                LinearGradient(colors: [.black.opacity(0.6), .black.opacity(0)], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 72)
-                    .frame(maxHeight: .infinity, alignment: .top)
-            }
 
             VStack(alignment: .leading, spacing: 0) {
                 header
@@ -53,7 +34,7 @@ struct ItemCardView: View {
                     Spacer(minLength: 0)
                     Text(footerDetail)
                         .font(.system(size: 11))
-                        .foregroundStyle(secondaryText)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                         .padding(.bottom, 6)
@@ -75,7 +56,7 @@ struct ItemCardView: View {
                 HStack(spacing: 4) {
                     Text(item.type.displayName)
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(primaryText)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     if isPinned {
                         Image(systemName: "pin.fill")
@@ -87,7 +68,7 @@ struct ItemCardView: View {
                 }
                 Text(Self.relativeDate(item.lastUsedAt))
                     .font(.system(size: 11))
-                    .foregroundStyle(isFullBleedImage ? Color.white.opacity(0.8) : Color.primary.opacity(0.8))
+                    .foregroundStyle(Color.primary.opacity(0.8))
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
@@ -149,7 +130,13 @@ struct ItemCardView: View {
     private var preview: some View {
         switch item.type {
         case .image:
-            if thumbnail.image == nil {
+            if let image = thumbnail.image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: min(side * 0.8, image.size.width), maxHeight: min(side * 0.64, image.size.height))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
                 Image(systemName: "photo")
                     .font(.system(size: 34))
                     .foregroundStyle(.secondary)
@@ -175,7 +162,7 @@ struct ItemCardView: View {
             .font(.system(size: previewFontSize))
             .lineLimit(lines)
             .multilineTextAlignment(.leading)
-            .foregroundStyle(primaryText)
+            .foregroundStyle(.primary)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -185,11 +172,11 @@ struct ItemCardView: View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(host)
                 .font(.system(size: previewFontSize, weight: .semibold))
-                .foregroundStyle(primaryText)
+                .foregroundStyle(.primary)
                 .lineLimit(2)
             Text(url)
                 .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(secondaryText)
+                .foregroundStyle(.secondary)
                 .lineLimit(6)
                 .truncationMode(.middle)
         }
@@ -212,16 +199,16 @@ struct ItemCardView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.previewText)
                     .font(.system(size: previewFontSize, weight: .semibold))
-                    .foregroundStyle(primaryText)
+                    .foregroundStyle(.primary)
                     .lineLimit(2)
                 if paths.count > 1 {
                     Text("共 \(paths.count) 项")
                         .font(.system(size: 11))
-                        .foregroundStyle(secondaryText)
+                        .foregroundStyle(.secondary)
                 } else {
                     Text("~" + folder.deletingLastPathComponent)
                         .font(.system(size: 11))
-                        .foregroundStyle(secondaryText)
+                        .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.head)
                 }
@@ -239,7 +226,7 @@ struct ItemCardView: View {
                 .frame(maxWidth: .infinity)
             Text(hex)
                 .font(.system(size: previewFontSize, design: .monospaced).weight(.medium))
-                .foregroundStyle(primaryText)
+                .foregroundStyle(.primary)
         }
     }
 

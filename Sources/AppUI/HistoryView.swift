@@ -291,8 +291,7 @@ public struct HistoryView: View {
                 }
             }
             .background(ScrollFollower(
-                selection: viewModel.selection, items: viewModel.items,
-                side: side, metrics: metrics
+                selection: viewModel.selection, viewModel: viewModel, items: viewModel.items, side: side
             ))
             .onChange(of: visibleCards, initial: true) { _, count in
                 viewModel.visibleCards = count
@@ -338,9 +337,10 @@ public struct HistoryView: View {
         }
         .simultaneousGesture(TapGesture().onEnded { panelController.selectCard(item.id) })
         .task(id: item.id) {
-            await viewModel.loadThumbnail(for: item)
+            viewModel.requestThumbnail(for: item)
             await viewModel.loadFileIcon(for: item)
         }
+        .onDisappear { viewModel.cancelThumbnailRequest(for: item.id) }
     }
 }
 
@@ -376,15 +376,19 @@ private struct ScrollLocator: NSViewRepresentable {
 /// Keeps the selected card in view without updating the whole panel.
 private struct ScrollFollower: View {
     @ObservedObject var selection: SelectionModel
+    let viewModel: HistoryViewModel
     let items: [ClipItemDTO]
     let side: CGFloat
-    let metrics: ScrollMetrics
 
     var body: some View {
         Color.clear
-            .onChange(of: selection.selectedID) { _, id in
+            .onChange(of: selection.selectedID, initial: true) { previous, id in
                 guard let id, let index = items.firstIndex(where: { $0.id == id }) else { return }
-                metrics.reveal(leading: CGFloat(index) * (side + HistoryView.spacing), width: side)
+                let priorIndex = items.firstIndex { $0.id == previous } ?? index
+                viewModel.prefetchThumbnails(near: index, direction: index < priorIndex ? -1 : 1)
+                if previous != id {
+                    viewModel.scrollMetrics.reveal(leading: CGFloat(index) * (side + HistoryView.spacing), width: side)
+                }
             }
     }
 }
