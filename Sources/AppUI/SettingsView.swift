@@ -127,10 +127,10 @@ public struct SettingsView: View {
 
             Section("权限") {
                 LabeledContent("辅助功能（模拟粘贴）") {
-                    if settings.history.pasteService.isAccessibilityGranted {
+                    if settings.history.environment.pasteService.isAccessibilityGranted {
                         Label("已授权", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     } else {
-                        Button("去授权") { settings.history.pasteService.requestAccessibilityPermission() }
+                        Button("去授权") { settings.history.environment.pasteService.requestAccessibilityPermission() }
                     }
                 }
                 Text("未授权时自动降级为「仅复制」，可手动 ⌘V 粘贴。")

@@ -1,0 +1,24 @@
+import AppCore
+import AppKit
+import AppStorage
+import Foundation
+
+/// Composition root owning shared storage and core services for the UI layer.
+@MainActor
+public final class AppEnvironment {
+    public let store: ClipStore
+    public let monitor: ClipboardMonitor
+    public let pasteService: PasteService
+    public let stack: StackEngine
+
+    /// Frontmost app captured when the panel opens or a text item is created; paste target.
+    public var targetApp: NSRunningApplication?
+
+    public init(store: ClipStore) {
+        self.store = store
+        monitor = ClipboardMonitor(store: store)
+        pasteService = PasteService(store: store, monitor: monitor)
+        stack = StackEngine(persistURL: store.stack.payloads.directory.deletingLastPathComponent().appendingPathComponent("stack.json"))
+        stack.restore { store.item(id: $0) }
+    }
+}

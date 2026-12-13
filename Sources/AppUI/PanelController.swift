@@ -67,7 +67,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
-        viewModel.targetApp = NSWorkspace.shared.frontmostApplication
+        viewModel.environment.targetApp = NSWorkspace.shared.frontmostApplication
         positionPanel()
         viewModel.refresh()
         animationToken += 1

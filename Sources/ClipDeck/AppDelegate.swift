@@ -6,6 +6,7 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private(set) var environment: AppEnvironment?
     private(set) var viewModel: HistoryViewModel?
     private var settingsViewModel: SettingsViewModel?
     private var panelController: PanelController?
@@ -18,12 +19,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
             let store = try ClipStore()
-            let viewModel = HistoryViewModel(store: store)
+            let env = AppEnvironment(store: store)
+            self.environment = env
+            let viewModel = HistoryViewModel(environment: env)
             self.viewModel = viewModel
             settingsViewModel = SettingsViewModel(history: viewModel)
             panelController = PanelController(viewModel: viewModel)
             editor = ItemEditorController(viewModel: viewModel)
-            viewModel.monitor.start()
+            env.monitor.start()
             viewModel.applyHistoryCap()
             Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak viewModel] _ in
                 guard UserDefaults.standard.integer(forKey: "retentionDays") > 0 else { return }
@@ -106,7 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func newTextItem() {
-        viewModel?.targetApp = NSWorkspace.shared.frontmostApplication
+        environment?.targetApp = NSWorkspace.shared.frontmostApplication
         viewModel?.requestNewTextItem()
     }
 

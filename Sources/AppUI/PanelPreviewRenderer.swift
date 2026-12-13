@@ -17,11 +17,11 @@ public enum PanelPreviewRenderer {
             try fileManager.createDirectory(at: scratch, withIntermediateDirectories: true)
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
-            let sample = try HistoryViewModel(store: try ClipStore(directory: scratch))
-            try seed(store: sample.store)
+            let sample = HistoryViewModel(environment: AppEnvironment(store: try ClipStore(directory: scratch)))
+            try seed(store: sample.environment.store)
             sample.refresh()
 
-            let empty = try HistoryViewModel(store: try ClipStore(directory: scratch.appendingPathComponent("empty")))
+            let empty = HistoryViewModel(environment: AppEnvironment(store: try ClipStore(directory: scratch.appendingPathComponent("empty"))))
 
             // Same controller instance is fine: the panel is never shown.
             let controller = PanelController(viewModel: sample)
@@ -173,8 +173,8 @@ public enum PanelPreviewRenderer {
             .appendingPathComponent("clipdeck-bench-\(UUID().uuidString)", isDirectory: true)
         do {
             try fileManager.createDirectory(at: scratch, withIntermediateDirectories: true)
-            let sample = try HistoryViewModel(store: try ClipStore(directory: scratch))
-            try seedBenchmark(store: sample.store, count: 500)
+            let sample = HistoryViewModel(environment: AppEnvironment(store: try ClipStore(directory: scratch)))
+            try seedBenchmark(store: sample.environment.store, count: 500)
             sample.refresh()
 
             // The panel is never shown; the controller only receives callbacks.

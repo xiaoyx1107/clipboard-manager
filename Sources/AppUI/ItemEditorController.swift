@@ -24,11 +24,11 @@ public final class ItemEditorController: NSObject {
         if window == nil { window = buildWindow() }
         guard let window, let textView, let imageView, let titleLabel, let editBox else { return }
 
-        let text = item.flatMap { viewModel.store.fullText(for: $0) } ?? ""
+        let text = item.flatMap { viewModel.environment.store.fullText(for: $0) } ?? ""
         textView.string = text
         imageView.image = nil
 
-        if let item, item.type == .image, let data = viewModel.store.payloadData(for: item) {
+        if let item, item.type == .image, let data = viewModel.environment.store.payloadData(for: item) {
             imageView.image = NSImage(data: data)
             imageView.isHidden = false
             editBox.isHidden = true
@@ -56,21 +56,21 @@ public final class ItemEditorController: NSObject {
     @objc private func saveAndCopy() {
         guard commit() else { return }
         if let item = item {
-            viewModel.pasteService.copy(item)
+            viewModel.environment.pasteService.copy(item)
         } else {
-            viewModel.pasteService.copyRawText(currentText)
+            viewModel.environment.pasteService.copyRawText(currentText)
         }
         close()
     }
 
     @objc private func saveAndPaste() {
         guard commit() else { return }
-        let target = viewModel.targetApp
+        let target = viewModel.environment.targetApp
         close()
         if let item = item {
-            viewModel.pasteService.paste(item, into: target, prepareForInjection: {})
+            viewModel.environment.pasteService.paste(item, into: target, prepareForInjection: {})
         } else {
-            viewModel.pasteService.pasteRawText(currentText, into: target, prepareForInjection: {})
+            viewModel.environment.pasteService.pasteRawText(currentText, into: target, prepareForInjection: {})
         }
     }
 

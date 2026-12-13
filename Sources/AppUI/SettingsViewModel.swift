@@ -95,7 +95,7 @@ public final class SettingsViewModel: ObservableObject {
     public func createPinboard() {
         let name = newPinboardName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        history.store.createCollection(name: name)
+        history.environment.store.createCollection(name: name)
         newPinboardName = ""
         history.refresh()
         refreshPinboards()
@@ -104,14 +104,14 @@ public final class SettingsViewModel: ObservableObject {
     public func rename(id: UUID, name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        history.store.renameCollection(id: id, name: trimmed)
+        history.environment.store.renameCollection(id: id, name: trimmed)
         history.refresh()
         refreshPinboards()
     }
 
     /// History items are kept; only the board and its pins are removed.
     public func deletePinboard(id: UUID) {
-        history.store.deleteCollection(id: id)
+        history.environment.store.deleteCollection(id: id)
         if history.activeCollectionID == id { history.activeCollectionID = nil }
         history.refresh()
         refreshPinboards()

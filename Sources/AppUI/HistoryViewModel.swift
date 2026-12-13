@@ -5,8 +5,8 @@ import Combine
 import Foundation
 import ImageIO
 
-/// View model behind the history panel. Owns the storage/core services and
-/// exposes every keyboard-driven action in one place.
+/// View model behind the history panel. Exposes list state and
+/// keyboard-driven actions while delegating services to `AppEnvironment`.
 @MainActor
 public final class HistoryViewModel: ObservableObject {
     @Published public var items: [ClipItemDTO] = []
@@ -65,27 +65,22 @@ public final class HistoryViewModel: ObservableObject {
     /// Opens the settings window; wired by the app delegate.
     public var openSettingsHandler: (() -> Void)?
 
-    public let store: ClipStore
-    public let monitor: ClipboardMonitor
-    public let pasteService: PasteService
-    public let stack: StackEngine
+    public let environment: AppEnvironment
+    private var store: ClipStore { environment.store }
+    private var monitor: ClipboardMonitor { environment.monitor }
+    private var pasteService: PasteService { environment.pasteService }
+    private var stack: StackEngine { environment.stack }
 
     private var searchTask: Task<Void, Never>?
     private var retentionTask: Task<Void, Never>?
-    /// Frontmost app captured when the panel opens; paste target.
-    public var targetApp: NSRunningApplication?
 
-    public init(store: ClipStore) {
-        self.store = store
-        monitor = ClipboardMonitor(store: store)
-        pasteService = PasteService(store: store, monitor: monitor)
-        stack = StackEngine(persistURL: store.stack.payloads.directory.deletingLastPathComponent().appendingPathComponent("stack.json"))
+    public init(environment: AppEnvironment) {
+        self.environment = environment
         let defaults = UserDefaults.standard
         recordingPaused = defaults.bool(forKey: "recordingPaused")
         let fontSize = defaults.integer(forKey: Self.cardPreviewFontSizeKey)
         cardPreviewFontSize = Self.cardPreviewFontSizes.contains(fontSize) ? fontSize : 13
         monitor.isPaused = recordingPaused
-        stack.restore { store.item(id: $0) }
         monitor.onRecord = { [weak self] in self?.scheduleRetention() }
         refresh()
     }
@@ -318,7 +313,7 @@ public final class HistoryViewModel: ObservableObject {
         statusMessage = nil
 
         let ids = Set(targets.map(\.id))
-        let target = targetApp
+        let target = environment.targetApp
         let injected: (Int) -> Void = { [weak self] version in
             guard let self else { return }
             self.pasteService.advance(self.stack, pasted: ids, version: version, target: target)

@@ -20,7 +20,7 @@ public struct HistoryView: View {
 
     public init(viewModel: HistoryViewModel, panelController: PanelController) {
         self.viewModel = viewModel
-        self.stack = viewModel.stack
+        self.stack = viewModel.environment.stack
         self.panelController = panelController
     }
 
