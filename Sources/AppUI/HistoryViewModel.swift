@@ -3,7 +3,6 @@ import AppKit
 import AppStorage
 import Combine
 import Foundation
-import ImageIO
 
 /// View model behind the history panel. Exposes list state and
 /// keyboard-driven actions while delegating services to `AppEnvironment`.
@@ -32,16 +31,7 @@ public final class HistoryViewModel: ObservableObject {
     @Published public var sort: ClipSort = .recentlyUsed
     @Published public var statusMessage: String?
 
-    // Thumbnails and icons live in per-card slots: loading one card's image
-    // re-renders that card only, never the whole strip.
-    private var thumbnailSlots: [UUID: MediaSlot] = [:]
-    private var fileIconSlots: [UUID: MediaSlot] = [:]
-    private var sourceIconSlots: [String: MediaSlot] = [:]
-    private let emptySlot = MediaSlot()
-    private typealias ThumbnailRequest = (id: UUID, path: String)
-    private var pendingThumbnails: [UUID: String] = [:]
-    private var preferredThumbnails: [ThumbnailRequest] = []
-    private var activeThumbnails = 0
+    public let media = MediaLoader()
 
     /// Full cards that fit in the strip; Page Up/Down move this many cards.
     var visibleCards = 1
@@ -80,132 +70,6 @@ public final class HistoryViewModel: ObservableObject {
 
     // MARK: - Loading
 
-    public func thumbnailSlot(for id: UUID) -> MediaSlot {
-        if let slot = thumbnailSlots[id] { return slot }
-        let slot = MediaSlot()
-        thumbnailSlots[id] = slot
-        return slot
-    }
-
-    public func fileIconSlot(for id: UUID) -> MediaSlot {
-        if let slot = fileIconSlots[id] { return slot }
-        let slot = MediaSlot()
-        fileIconSlots[id] = slot
-        return slot
-    }
-
-    public func sourceIconSlot(forBundleID bundleID: String?) -> MediaSlot {
-        guard let bundleID else { return emptySlot }
-        if let slot = sourceIconSlots[bundleID] { return slot }
-        let slot = MediaSlot()
-        sourceIconSlots[bundleID] = slot
-        return slot
-    }
-
-    /// Drops slots for items no longer listed, so their images are freed.
-    private func pruneSlots() {
-        let ids = Set(items.map(\.id))
-        thumbnailSlots = thumbnailSlots.filter { ids.contains($0.key) }
-        pendingThumbnails = pendingThumbnails.filter { ids.contains($0.key) }
-        preferredThumbnails.removeAll { !ids.contains($0.id) }
-        fileIconSlots = fileIconSlots.filter { ids.contains($0.key) }
-    }
-
-    func requestThumbnail(for item: ClipItemDTO) {
-        guard item.type == .image, let path = item.payloadPath else { return }
-        pendingThumbnails[item.id] = path
-        startThumbnails()
-    }
-
-    func cancelThumbnailRequest(for id: UUID) {
-        pendingThumbnails.removeValue(forKey: id)
-    }
-
-    /// Replace the previous lookahead so a jump or direction change gets priority.
-    func prefetchThumbnails(near index: Int, direction: Int) {
-        preferredThumbnails = [0, 1, 2, 3, 4, 5, 6, -1, -2, -3].compactMap { offset in
-            let neighbor = index + offset * direction
-            guard items.indices.contains(neighbor) else { return nil }
-            let item = items[neighbor]
-            guard item.type == .image, let path = item.payloadPath else { return nil }
-            return (item.id, path)
-        }
-        startThumbnails()
-    }
-
-    private func startThumbnails() {
-        while activeThumbnails < 2 {
-            let request: ThumbnailRequest
-            if !preferredThumbnails.isEmpty {
-                request = preferredThumbnails.removeFirst()
-            } else if let pending = pendingThumbnails.first {
-                request = (pending.key, pending.value)
-            } else {
-                return
-            }
-            pendingThumbnails.removeValue(forKey: request.id)
-            let slot = thumbnailSlot(for: request.id)
-            guard slot.image == nil, !slot.isLoading, !slot.failed else { continue }
-            slot.isLoading = true
-            activeThumbnails += 1
-            Task { [weak self] in
-                let image = await Task.detached(priority: .userInitiated) {
-                    ThumbnailDecoder.thumbnail(atPath: request.path)
-                }.value
-                guard let self else { return }
-                self.activeThumbnails -= 1
-                if self.thumbnailSlots[request.id] === slot {
-                    if let image {
-                        let size = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
-                        slot.image = NSImage(cgImage: image, size: size)
-                    } else {
-                        slot.failed = true
-                    }
-                    slot.isLoading = false
-                }
-                self.startThumbnails()
-            }
-        }
-    }
-
-    /// Loads the Finder icon for a file item off the main thread.
-    public func loadFileIcon(for item: ClipItemDTO) async {
-        guard item.type == .fileURL, let path = item.plainText?.split(separator: "\n").first.map(String.init) else { return }
-        let slot = fileIconSlot(for: item.id)
-        guard slot.image == nil, !slot.isLoading else { return }
-        slot.isLoading = true
-        let icon = await Task.detached { NSWorkspace.shared.icon(forFile: path) }.value
-        slot.image = icon
-    }
-
-    /// Fills in missing source-app icons (bundle id → app icon), one slot each.
-    private func loadSourceIcons() {
-        let missing = sourceApps.map(\.bundleID).filter {
-            let slot = sourceIconSlots[$0]
-            return slot == nil || (slot?.image == nil && slot?.isLoading == false && slot?.failed == false)
-        }
-        guard !missing.isEmpty else { return }
-        for bundleID in missing {
-            let slot = sourceIconSlot(forBundleID: bundleID)
-            slot.isLoading = true
-            Task { [weak self] in
-                let source = await Task.detached { () -> (NSImage, CGFloat?)? in
-                    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-                    let icon = NSWorkspace.shared.icon(forFile: url.path)
-                    return (icon, icon.dominantHue)
-                }.value
-                guard let self else { return }
-                let slot = self.sourceIconSlot(forBundleID: bundleID)
-                if let (icon, hue) = source {
-                    slot.sourceHue = hue
-                    slot.image = icon
-                } else {
-                    slot.failed = true
-                }
-            }
-        }
-    }
-
     public func refresh() {
         searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -233,8 +97,8 @@ public final class HistoryViewModel: ObservableObject {
         collections = store.collections()
         pinnedIDs = store.pinnedItemIDs()
         sourceApps = store.sourceApps()
-        pruneSlots()
-        loadSourceIcons()
+        media.prune(keeping: Set(items.map(\.id)))
+        media.loadSourceIcons(for: sourceApps.map(\.bundleID))
 
         selection.multiSelection = selection.multiSelection.filter { id in items.contains { $0.id == id } }
         if let selectedID, !items.contains(where: { $0.id == selectedID }) {
@@ -508,42 +372,6 @@ public final class SelectionModel: ObservableObject {
     func isMulti(_ id: UUID) -> Bool { multiSelection.contains(id) }
 }
 
-/// One card's lazily loaded image. A plain object the card observes, so when
-/// the image arrives only that card redraws.
-@MainActor
-public final class MediaSlot: ObservableObject {
-    @Published public var image: NSImage?
-    var sourceHue: CGFloat?
-    var isLoading = false
-    var failed = false
-}
-
-private extension NSImage {
-    /// Sample once per source app, skipping transparent edges and neutral pixels.
-    var dominantHue: CGFloat? {
-        let side = 12
-        var rect = CGRect(x: 0, y: 0, width: side, height: side)
-        guard let image = cgImage(forProposedRect: &rect, context: nil, hints: nil),
-              let sample = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
-                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: sample) else { return nil }
-        context.cgContext.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
-        var weights = [CGFloat](repeating: 0, count: 24)
-        for y in 0..<side {
-            for x in 0..<side {
-                guard let color = sample.colorAt(x: x, y: y), color.alphaComponent > 0.7,
-                      color.saturationComponent > 0.25 else { continue }
-                let index = Int((color.hueComponent * 24).rounded()) % 24
-                weights[index] += color.saturationComponent * color.brightnessComponent
-            }
-        }
-        guard let peak = weights.indices.max(by: { weights[$0] < weights[$1] }),
-              weights[peak] > 2 else { return nil }
-        return CGFloat(peak) / 24
-    }
-}
-
 /// Scrolls by the known offset of each card.
 final class ScrollMetrics {
     private weak var scrollView: NSScrollView?
@@ -594,20 +422,5 @@ final class ScrollMetrics {
         let x = min(max(0, offset), max(0, contentWidth - clip.bounds.width))
         clip.scroll(to: NSPoint(x: x, y: clip.bounds.minY))
         scrollView.reflectScrolledClipView(clip)
-    }
-}
-
-private enum ThumbnailDecoder {
-    static func thumbnail(atPath path: String) -> CGImage? {
-        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, sourceOptions) else { return nil }
-        // The largest preview is 186 pt wide; 384 pixels covers Retina.
-        let options: CFDictionary = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 384,
-        ] as CFDictionary
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
     }
 }

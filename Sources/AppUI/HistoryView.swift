@@ -298,7 +298,8 @@ public struct HistoryView: View {
                 }
             }
             .background(ScrollFollower(
-                selection: viewModel.selection, viewModel: viewModel, items: viewModel.items, side: side
+                selection: viewModel.selection, media: viewModel.media, metrics: metrics,
+                items: viewModel.items, side: side
             ))
             .onChange(of: visibleCards, initial: true) { _, count in
                 viewModel.visibleCards = count
@@ -332,9 +333,9 @@ public struct HistoryView: View {
             item: item,
             selection: viewModel.selection,
             isPinned: viewModel.pinnedIDs.contains(item.id),
-            thumbnail: viewModel.thumbnailSlot(for: item.id),
-            fileIcon: viewModel.fileIconSlot(for: item.id),
-            sourceIcon: viewModel.sourceIconSlot(forBundleID: item.sourceBundleID),
+            thumbnail: viewModel.media.thumbnailSlot(for: item.id),
+            fileIcon: viewModel.media.fileIconSlot(for: item.id),
+            sourceIcon: viewModel.media.sourceIconSlot(forBundleID: item.sourceBundleID),
             side: side,
             previewFontSize: CGFloat(viewModel.cardPreviewFontSize)
         )
@@ -345,10 +346,10 @@ public struct HistoryView: View {
         }
         .simultaneousGesture(TapGesture().onEnded { panelController.selectCard(item.id) })
         .task(id: item.id) {
-            viewModel.requestThumbnail(for: item)
-            await viewModel.loadFileIcon(for: item)
+            viewModel.media.requestThumbnail(for: item)
+            await viewModel.media.loadFileIcon(for: item)
         }
-        .onDisappear { viewModel.cancelThumbnailRequest(for: item.id) }
+        .onDisappear { viewModel.media.cancelThumbnailRequest(for: item.id) }
     }
 }
 
@@ -384,7 +385,8 @@ private struct ScrollLocator: NSViewRepresentable {
 /// Keeps the selected card in view without updating the whole panel.
 private struct ScrollFollower: View {
     @ObservedObject var selection: SelectionModel
-    let viewModel: HistoryViewModel
+    let media: MediaLoader
+    let metrics: ScrollMetrics
     let items: [ClipItemDTO]
     let side: CGFloat
 
@@ -393,10 +395,10 @@ private struct ScrollFollower: View {
             .onChange(of: selection.selectedID, initial: true) { previous, id in
                 guard let id, let index = items.firstIndex(where: { $0.id == id }) else { return }
                 let priorIndex = items.firstIndex { $0.id == previous } ?? index
-                viewModel.prefetchThumbnails(near: index, direction: index < priorIndex ? -1 : 1)
+                media.prefetchThumbnails(in: items, near: index, direction: index < priorIndex ? -1 : 1)
                 if previous != id {
-                    viewModel.scrollMetrics.reveal(leading: CGFloat(index) * (side + HistoryView.spacing),
-                                                   width: side + 2 * HistoryView.ringInset)
+                    metrics.reveal(leading: CGFloat(index) * (side + HistoryView.spacing),
+                                   width: side + 2 * HistoryView.ringInset)
                 }
             }
     }
