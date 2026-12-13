@@ -25,6 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             editor = ItemEditorController(viewModel: viewModel)
             viewModel.monitor.start()
             viewModel.applyHistoryCap()
+            Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak viewModel] _ in
+                guard UserDefaults.standard.integer(forKey: "retentionDays") > 0 else { return }
+                Task { @MainActor in viewModel?.applyHistoryCap() }
+            }
 
             Task {
                 if await store.repairSearchIndex(), !viewModel.query.isEmpty {

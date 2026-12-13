@@ -29,13 +29,27 @@ public final class StackEngine: ObservableObject {
     /// Removes the item (typically after it was pasted) and returns the next one.
     @discardableResult
     public func consume(id: UUID) -> ClipItemDTO? {
-        items.removeAll { $0.id == id }
-        persist()
+        remove(ids: [id])
         return items.first
     }
 
     public func remove(id: UUID) {
-        items.removeAll { $0.id == id }
+        remove(ids: [id])
+    }
+
+    public func remove(ids: Set<UUID>) {
+        guard items.contains(where: { ids.contains($0.id) }) else { return }
+        items.removeAll { ids.contains($0.id) }
+        persist()
+    }
+
+    public func replace(id: UUID, with item: ClipItemDTO) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        if id != item.id, items.contains(where: { $0.id == item.id }) {
+            items.remove(at: index)
+        } else {
+            items[index] = item
+        }
         persist()
     }
 

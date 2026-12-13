@@ -1,30 +1,31 @@
 import AppKit
 import CoreData
+import CryptoKit
 import Foundation
 
 /// High-level storage facade used by the UI and the clipboard monitor.
-/// All calls run on the main actor via the view context; payloads and the
-/// FTS index are kept in sync after every successful save.
+/// Metadata changes are serialized on the view context. File preparation,
+/// search and retention scans can run independently of the UI.
 @MainActor
 public final class ClipStore {
     public let stack: CoreDataStack
     public let searchIndex: SearchIndex
-    private var isRepairingSearchIndex = false
+    private var writesDuringRepair: Set<UUID>?
 
     /// Payloads larger than this are written to disk even when inline storage is possible.
-    public static let inlineTextLimit = 64 * 1024
+    public nonisolated static let inlineTextLimit = 64 * 1024
 
     public init(directory: URL? = nil) throws {
         let dir = try directory ?? CoreDataStack.defaultDirectory()
         stack = try CoreDataStack(directory: dir)
-        searchIndex = try SearchIndex(directory: dir)
+        searchIndex = try SearchIndex.open(in: dir)
     }
 
-    private var context: NSManagedObjectContext { stack.viewContext }
+    var context: NSManagedObjectContext { stack.viewContext }
 
     // MARK: - Insert / deduplicate
 
-    public struct NewItem {
+    public struct NewItem: Sendable {
         public let type: ClipContentType
         public let plainText: String?
         public let previewText: String
@@ -48,56 +49,123 @@ public final class ClipStore {
         }
     }
 
-    /// Inserts an item, or refreshes usage when identical content already exists.
+    private struct PreparedItem: Sendable {
+        let item: NewItem
+        let digest: String
+        let file: URL?
+        let size: Int
+        var hash: String { "\(item.type.rawValue):\(digest)" }
+
+        init(_ item: NewItem, payloads: PayloadStore) throws {
+            self.item = item
+            let data = item.payload ?? Data((item.plainText ?? item.previewText).utf8)
+            size = data.count
+            if item.payload != nil || size > ClipStore.inlineTextLimit {
+                let ext = item.payload == nil ? "txt" : item.payloadExtension ?? "bin"
+                (file, digest) = try payloads.store(data: data, fileExtension: ext)
+            } else {
+                digest = PayloadStore.sha256Hex(of: data)
+                file = nil
+            }
+        }
+    }
+
     @discardableResult
     public func recordItem(_ new: NewItem) throws -> ClipItemDTO {
-        let hashInput = new.payload ?? Data((new.plainText ?? new.previewText).utf8)
-        let hash = PayloadStore.sha256Hex(of: hashInput)
+        try save(PreparedItem(new, payloads: stack.payloads))
+    }
 
-        if let existing = fetchObject(contentHash: hash) {
-            touchObject(existing)
-            try saveAndIndex()
-            return CoreDataStack.dto(from: existing)
+    /// Keep hashing and large file writes off the pasteboard polling thread.
+    public func recordCapture(_ new: NewItem) async throws {
+        let payloads = stack.payloads
+        let prepared = try await Task.detached { try PreparedItem(new, payloads: payloads) }.value
+        // A deletion may have released the same file while the write was in flight.
+        if let file = prepared.file, !FileManager.default.fileExists(atPath: file.path) {
+            try recordItem(new)
+        } else {
+            _ = try save(prepared)
+        }
+    }
+
+    private func match(_ prepared: PreparedItem) -> NSManagedObject? {
+        if let found = fetchObject(contentHash: prepared.hash) { return found }
+        // Older versions hashed bytes alone. An edit could leave a stale digest.
+        guard let legacy = fetchObject(contentHash: prepared.digest),
+              legacy.value(forKey: "type") as? String == prepared.item.type.rawValue else { return nil }
+        if prepared.item.payload == nil, let text = legacy.value(forKey: "plainText") as? String,
+           text != prepared.item.plainText { return nil }
+        return legacy
+    }
+
+    private func save(_ prepared: PreparedItem, editing original: NSManagedObject? = nil) throws -> ClipItemDTO {
+        let new = prepared.item
+        let existing = match(prepared)
+        let item = existing ?? original ?? NSEntityDescription.insertNewObject(forEntityName: "ClipItem", into: context)
+        let oldPath = original?.value(forKeyPath: "payload.filePath") as? String
+        var mergedID: UUID?
+        if let original, original != item {
+            // Keep the existing destination and transfer any missing pins.
+            let joins = item.value(forKey: "collectionItems") as? Set<NSManagedObject> ?? []
+            let pinned = Set(joins.compactMap { $0.value(forKey: "collection") as? NSManagedObject })
+            for join in original.value(forKey: "collectionItems") as? Set<NSManagedObject> ?? [] {
+                if let board = join.value(forKey: "collection") as? NSManagedObject, !pinned.contains(board) {
+                    join.setValue(item, forKey: "item")
+                }
+            }
+            mergedID = original.value(forKey: "id") as? UUID
+            context.delete(original)
         }
 
-        let item = NSEntityDescription.insertNewObject(forEntityName: "ClipItem", into: context)
-        let now = Date()
-        item.setValue(UUID(), forKey: "id")
-        item.setValue(hash, forKey: "contentHash")
-        item.setValue(new.type.rawValue, forKey: "type")
-        item.setValue(new.previewText, forKey: "previewText")
-        item.setValue(now, forKey: "createdAt")
-        item.setValue(now, forKey: "lastUsedAt")
-        item.setValue(0, forKey: "useCount")
-
-        if let text = new.plainText, text.utf8.count <= ClipStore.inlineTextLimit {
-            item.setValue(text, forKey: "plainText")
-        } else if let text = new.plainText, let data = text.data(using: .utf8) {
-            try attachPayload(data: data, extension: "txt", uti: new.uti ?? "public.utf8-plain-text", to: item)
+        item.setValue(prepared.hash, forKey: "contentHash")
+        if existing != nil {
+            touchObject(item)
+        } else {
+            if original == nil {
+                let now = Date()
+                item.setValue(UUID(), forKey: "id")
+                item.setValue(now, forKey: "createdAt")
+                item.setValue(now, forKey: "lastUsedAt")
+                item.setValue(0, forKey: "useCount")
+                if let bundleID = new.sourceBundleID {
+                    item.setValue(upsertSourceApp(bundleID: bundleID, name: new.sourceAppName), forKey: "sourceApp")
+                }
+            }
+            replaceContent(of: item, with: prepared)
         }
 
-        if let payload = new.payload {
-            try attachPayload(data: payload, extension: new.payloadExtension ?? "bin",
-                              uti: new.uti ?? "public.data", to: item)
+        do { try context.save() } catch {
+            context.rollback()
+            if let file = prepared.file { releaseFiles([file.path]) }
+            throw error
         }
-
-        if let bundleID = new.sourceBundleID {
-            item.setValue(upsertSourceApp(bundleID: bundleID, name: new.sourceAppName), forKey: "sourceApp")
+        if let mergedID { searchIndex.delete(itemID: mergedID) }
+        if existing == nil {
+            if let id = item.value(forKey: "id") as? UUID { writesDuringRepair?.insert(id) }
+            index(object: item, inserting: original == nil, text: new.plainText)
         }
-
-        try saveAndIndex()
+        if let oldPath { releaseFiles([oldPath]) }
         return CoreDataStack.dto(from: item)
     }
 
-    private func attachPayload(data: Data, extension ext: String, uti: String, to item: NSManagedObject) throws {
-        let (url, hash) = try stack.payloads.store(data: data, fileExtension: ext)
-        let payload = NSEntityDescription.insertNewObject(forEntityName: "ClipPayload", into: context)
-        payload.setValue(UUID(), forKey: "id")
-        payload.setValue(url.path, forKey: "filePath")
-        payload.setValue(Int64(data.count), forKey: "byteSize")
-        payload.setValue(uti, forKey: "uti")
-        payload.setValue(hash, forKey: "sha256")
-        item.setValue(payload, forKey: "payload")
+    private func replaceContent(of item: NSManagedObject, with prepared: PreparedItem) {
+        let new = prepared.item
+        if let old = item.value(forKey: "payload") as? NSManagedObject {
+            item.setValue(nil, forKey: "payload")
+            context.delete(old)
+        }
+        item.setValue(new.type.rawValue, forKey: "type")
+        item.setValue(new.previewText, forKey: "previewText")
+        let inline = new.plainText.flatMap { $0.utf8.count <= Self.inlineTextLimit ? $0 : nil }
+        item.setValue(inline, forKey: "plainText")
+        if let file = prepared.file {
+            let payload = NSEntityDescription.insertNewObject(forEntityName: "ClipPayload", into: context)
+            payload.setValue(UUID(), forKey: "id")
+            payload.setValue(file.path, forKey: "filePath")
+            payload.setValue(Int64(prepared.size), forKey: "byteSize")
+            payload.setValue(new.uti ?? (new.payload == nil ? "public.utf8-plain-text" : "public.data"), forKey: "uti")
+            payload.setValue(prepared.digest, forKey: "sha256")
+            item.setValue(payload, forKey: "payload")
+        }
     }
 
     private func upsertSourceApp(bundleID: String, name: String?) -> NSManagedObject {
@@ -116,57 +184,6 @@ public final class ClipStore {
 
     // MARK: - Queries
 
-    public func recent(limit: Int = 100, type: ClipContentType? = nil,
-                       sourceBundleID: String? = nil, sort: ClipSort = .recentlyUsed) -> [ClipItemDTO] {
-        let request = historyRequest(type: type, sourceBundleID: sourceBundleID, sort: sort)
-        request.fetchLimit = limit
-        return ((try? context.fetch(request)) ?? []).map(CoreDataStack.dto(from:))
-    }
-
-    /// Apply metadata filters and the selected order before limiting the results.
-    public func search(_ query: String, type: ClipContentType? = nil,
-                       sourceBundleID: String? = nil, sort: ClipSort = .recentlyUsed, limit: Int = 100) -> [ClipItemDTO] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return recent(limit: limit, type: type, sourceBundleID: sourceBundleID, sort: sort) }
-        guard limit > 0 else { return [] }
-        let ids = searchIndex.search(trimmed, limit: nil)
-        guard !ids.isEmpty else { return [] }
-
-        let request = historyRequest(type: type, sourceBundleID: sourceBundleID, sort: sort)
-        let batchSize = 500
-        if ids.count <= batchSize {
-            let matches = NSPredicate(format: "id IN %@", ids as NSArray)
-            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [request.predicate, matches].compactMap { $0 })
-            request.fetchLimit = limit
-            return ((try? context.fetch(request)) ?? []).map(CoreDataStack.dto(from:))
-        }
-
-        // Scan in display order so wide matches only need the first few pages.
-        let matchingIDs = Set(ids)
-        request.fetchLimit = batchSize
-        var result: [ClipItemDTO] = []
-        while let page = try? context.fetch(request), !page.isEmpty {
-            for object in page {
-                guard let id = object.value(forKey: "id") as? UUID, matchingIDs.contains(id) else { continue }
-                result.append(CoreDataStack.dto(from: object))
-                if result.count == limit { return result }
-            }
-            if page.count < batchSize { break }
-            request.fetchOffset += page.count
-        }
-        return result
-    }
-
-    private func historyRequest(type: ClipContentType?, sourceBundleID: String?, sort: ClipSort) -> NSFetchRequest<NSManagedObject> {
-        let request = NSFetchRequest<NSManagedObject>(entityName: "ClipItem")
-        var predicates: [NSPredicate] = []
-        if let type { predicates.append(NSPredicate(format: "type == %@", type.rawValue)) }
-        if let sourceBundleID { predicates.append(NSPredicate(format: "sourceApp.bundleID == %@", sourceBundleID)) }
-        request.predicate = predicates.isEmpty ? nil : NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
-        request.sortDescriptors = [sort.sortDescriptor, NSSortDescriptor(key: "id", ascending: true)]
-        return request
-    }
-
     public func sourceApps() -> [SourceAppDTO] {
         let request = NSFetchRequest<NSManagedObject>(entityName: "SourceApp")
         request.sortDescriptors = [NSSortDescriptor(key: "displayName", ascending: true)]
@@ -176,25 +193,11 @@ public final class ClipStore {
         }
     }
 
-    /// Replaces an item's text content (used by the editor).
-    public func updateText(id: UUID, text: String) {
-        guard let object = fetchObject(id: id) else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var type: ClipContentType = .text
-        if let first = trimmed.split(separator: "\n").first, ClipStore.isSingleLineURL(String(first)) {
-            type = .link
-        } else if ClipStore.isHexColor(trimmed) {
-            type = .color
-        }
-        object.setValue(type.rawValue, forKey: "type")
-        object.setValue(text, forKey: "plainText")
-        object.setValue(String(text.prefix(500)), forKey: "previewText")
-        let newHash = PayloadStore.sha256Hex(of: Data(text.utf8))
-        if fetchObject(contentHash: newHash) == nil {
-            object.setValue(newHash, forKey: "contentHash")
-        }
-        try? context.save()
-        index(object: object)
+    @discardableResult
+    public func updateText(id: UUID, text: String) -> ClipItemDTO? {
+        guard let object = fetchObject(id: id) else { return nil }
+        let new = NewItem(type: Self.classify(text: text), plainText: text, previewText: String(text.prefix(500)))
+        return try? save(PreparedItem(new, payloads: stack.payloads), editing: object)
     }
 
     // MARK: - Text classification (shared with the monitor)
@@ -230,24 +233,20 @@ public final class ClipStore {
     }
 
     public func fullText(for item: ClipItemDTO) -> String? {
-        if let object = fetchObject(id: item.id),
-           let text = object.value(forKey: "plainText") as? String,
-           item.type != .richText || !text.isEmpty {
-            return text
+        guard let current = self.item(id: item.id) else { return nil }
+        return Self.textContent(current)
+    }
+
+    private nonisolated static func textContent(_ item: ClipItemDTO) -> String? {
+        if let text = item.plainText, !text.isEmpty { return text }
+        guard item.type != .image else { return nil }
+        guard let path = item.payloadPath else { return item.previewText.isEmpty ? nil : item.previewText }
+        // Never substitute a truncated preview or a file count for a missing payload.
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        if item.type == .richText, item.payloadUTI == "public.rtf" {
+            return NSAttributedString(rtf: data, documentAttributes: nil)?.string
         }
-        if let data = payloadData(for: item) {
-            switch item.type {
-            case .richText where item.payloadUTI == "public.rtf":
-                if let text = NSAttributedString(rtf: data, documentAttributes: nil)?.string, !text.isEmpty {
-                    return text
-                }
-            case .text, .link, .richText:
-                return String(data: data, encoding: .utf8)
-            default:
-                break
-            }
-        }
-        return item.previewText.isEmpty ? nil : item.previewText
+        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - Usage / deletion / pruning
@@ -255,7 +254,7 @@ public final class ClipStore {
     public func touch(id: UUID) {
         guard let object = fetchObject(id: id) else { return }
         touchObject(object)
-        try? saveAndIndex()
+        do { try context.save() } catch { context.rollback() }
     }
 
     private func touchObject(_ object: NSManagedObject) {
@@ -264,46 +263,40 @@ public final class ClipStore {
         object.setValue(count + 1, forKey: "useCount")
     }
 
+    /// Shared paths can still be referenced by older records. Fail closed on a fetch error.
+    private func releaseFiles(_ paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        let request = NSFetchRequest<NSDictionary>(entityName: "ClipPayload")
+        request.resultType = .dictionaryResultType
+        request.propertiesToFetch = ["filePath"]
+        request.predicate = NSPredicate(format: "filePath IN %@", Array(paths))
+        guard let rows = try? context.fetch(request) else { return }
+        let retained = Set(rows.compactMap { $0["filePath"] as? String })
+        for path in paths.subtracting(retained) { stack.payloads.remove(path: path) }
+    }
+
     public func delete(id: UUID) {
-        guard let object = fetchObject(id: id) else { return }
-        if let payload = object.value(forKey: "payload") as? NSManagedObject,
-           let path = payload.value(forKey: "filePath") as? String {
-            stack.payloads.remove(path: path)
-        }
-        context.delete(object)
-        searchIndex.delete(itemID: id)
-        try? context.save()
+        _ = delete(ids: [id])
     }
 
-    /// Removes unpinned items beyond the cap and (optionally) older than `olderThan`.
-    /// Returns number removed. Pinned items are always kept.
-    @discardableResult
-    public func pruneHistory(maxItems: Int, olderThan: Date? = nil) -> Int {
+    public func delete(ids: [UUID]) -> Set<UUID> {
         let request = NSFetchRequest<NSManagedObject>(entityName: "ClipItem")
-        request.sortDescriptors = [NSSortDescriptor(key: "lastUsedAt", ascending: false)]
-        guard let all = try? context.fetch(request) else { return 0 }
-        var removed = 0
-        for (position, object) in all.enumerated() {
-            let beyondCap = position >= maxItems
-            let tooOld = olderThan.map { ((object.value(forKey: "lastUsedAt") as? Date) ?? .distantPast) < $0 } ?? false
-            guard beyondCap || tooOld else { continue }
-            let pins = object.value(forKey: "collectionItems") as? Set<NSManagedObject>
-            if let pins, !pins.isEmpty { continue }
-            remove(object: object)
-            removed += 1
-        }
-        if removed > 0 { try? context.save() }
-        return removed
+        request.predicate = NSPredicate(format: "id IN %@", ids as NSArray)
+        return delete((try? context.fetch(request)) ?? [])
     }
 
-    private func remove(object: NSManagedObject) {
-        let id = object.value(forKey: "id") as? UUID ?? UUID()
-        if let payload = object.value(forKey: "payload") as? NSManagedObject,
-           let path = payload.value(forKey: "filePath") as? String {
-            stack.payloads.remove(path: path)
+    func delete(_ objects: [NSManagedObject]) -> Set<UUID> {
+        guard !objects.isEmpty else { return [] }
+        let ids = objects.compactMap { $0.value(forKey: "id") as? UUID }
+        let paths = Set(objects.compactMap { $0.value(forKeyPath: "payload.filePath") as? String })
+        objects.forEach(context.delete)
+        do { try context.save() } catch {
+            context.rollback()
+            return []
         }
-        context.delete(object)
-        searchIndex.delete(itemID: id)
+        searchIndex.delete(itemIDs: ids)
+        releaseFiles(paths)
+        return Set(ids)
     }
 
     // MARK: - Collections
@@ -391,33 +384,35 @@ public final class ClipStore {
 
     @discardableResult
     public func repairSearchIndex() async -> Bool {
-        guard !isRepairingSearchIndex else { return false }
-        isRepairingSearchIndex = true
-        defer { isRepairingSearchIndex = false }
+        guard writesDuringRepair == nil else { return false }
+        writesDuringRepair = []
+        defer { writesDuringRepair = nil }
 
         let background = stack.container.newBackgroundContext()
         let searchIndex = searchIndex
-        let changed = try? await background.perform {
+        let plan = try? await background.perform {
             try background.setQueryGenerationFrom(.current)
             defer { try? background.setQueryGenerationFrom(nil) }
             let request = NSFetchRequest<NSManagedObject>(entityName: "ClipItem")
             request.fetchBatchSize = 500
-            request.relationshipKeyPathsForPrefetching = ["sourceApp"]
-            var expected: [UUID: SearchIndex.Entry] = [:]
+            request.relationshipKeyPathsForPrefetching = ["sourceApp", "payload"]
+            var expected: [UUID: SHA256.Digest] = [:]
             for object in try background.fetch(request) {
                 guard let id = object.value(forKey: "id") as? UUID else { continue }
-                expected[id] = Self.indexEntry(for: object)
+                expected[id] = Self.indexEntry(for: object).fingerprint
             }
             return try searchIndex.itemsNeedingRepair(expected: expected)
         }
-        guard let changed, !changed.isEmpty, !Task.isCancelled else { return false }
-
+        guard let plan, !Task.isCancelled else { return false }
+        let changed = plan.changed.union(plan.missing)
+        guard !changed.isEmpty else { return false }
         var deadline = ContinuousClock.now + .milliseconds(5)
         for id in changed {
             // The background snapshot may predate a copy, edit, or delete.
+            guard writesDuringRepair?.contains(id) != true else { continue }
             if let object = fetchObject(id: id) {
-                index(object: object)
-            } else {
+                index(object: object, inserting: plan.missing.contains(id))
+            } else if !plan.missing.contains(id) {
                 searchIndex.delete(itemID: id)
             }
             if ContinuousClock.now >= deadline {
@@ -451,26 +446,16 @@ public final class ClipStore {
         return try? context.fetch(request).first
     }
 
-    private func saveAndIndex() throws {
-        guard context.hasChanges else { return }
-        let changed = context.insertedObjects.union(context.updatedObjects)
-        try context.save()
-        for object in changed where object.entity.name == "ClipItem" && !object.isDeleted {
-            index(object: object)
-        }
-    }
-
-    private func index(object: NSManagedObject) {
+    private func index(object: NSManagedObject, inserting: Bool = false, text: String? = nil) {
         guard let id = object.value(forKey: "id") as? UUID else { return }
-        let entry = Self.indexEntry(for: object)
-        searchIndex.upsert(itemID: id, text: entry.text, app: entry.app)
+        let entry = Self.indexEntry(for: object, text: text)
+        searchIndex.upsert(itemID: id, text: entry.text, app: entry.app, inserting: inserting)
     }
 
-    private nonisolated static func indexEntry(for object: NSManagedObject) -> SearchIndex.Entry {
-        let text = [object.value(forKey: "plainText") as? String,
-                    object.value(forKey: "previewText") as? String]
-            .compactMap { $0 }.joined(separator: "\n")
-        let app = (object.value(forKey: "sourceApp") as? NSManagedObject)?.value(forKey: "displayName") as? String ?? ""
-        return SearchIndex.Entry(text: text, app: app)
+    private nonisolated static func indexEntry(for object: NSManagedObject, text: String? = nil) -> SearchIndex.Entry {
+        let item = CoreDataStack.dto(from: object)
+        let body = text?.isEmpty == false ? text : textContent(item)
+        let content = [body, item.previewText].compactMap { $0 }.joined(separator: "\n")
+        return SearchIndex.Entry(text: content, app: item.sourceAppName ?? "")
     }
 }

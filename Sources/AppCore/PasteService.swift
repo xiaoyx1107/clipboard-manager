@@ -26,98 +26,113 @@ public final class PasteService {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    /// Loads the item onto the system pasteboard without pasting.
-    /// `plainText` strips formatting (rich text becomes plain text).
-    public func copy(_ item: ClipItemDTO, plainText: Bool = false) {
-        if plainText, let text = store.fullText(for: item) {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        } else {
-            writeToPasteboard(item)
-        }
-        monitor.suppressCurrentPasteboardState()
+    @discardableResult
+    public func copy(_ item: ClipItemDTO, plainText: Bool = false) -> Bool {
+        guard writeToPasteboard(item, plainText: plainText) else { return false }
         store.touch(id: item.id)
+        return true
     }
 
-    /// Puts arbitrary text on the pasteboard as self-produced content.
-    public func copyRawText(_ text: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        monitor.suppressCurrentPasteboardState()
+    @discardableResult
+    public func copyRawText(_ text: String) -> Bool {
+        write([text as NSString])
     }
 
-    /// Copy + synthesised ⌘V. `prepareForInjection` should hide the panel and
-    /// reactivate the target app; injection happens shortly afterwards.
-    public func paste(_ item: ClipItemDTO, plainText: Bool = false,
-                      into target: NSRunningApplication?,
-                      prepareForInjection: @escaping () -> Void) {
-        copy(item, plainText: plainText)
-        inject(into: target, prepareForInjection: prepareForInjection)
+    /// Return whether copying succeeded. Advance a queue only after dispatching ⌘V.
+    @discardableResult
+    public func paste(_ item: ClipItemDTO, plainText: Bool = false, into target: NSRunningApplication?,
+                      prepareForInjection: @escaping () -> Void, onInjected: @escaping (Int) -> Void = { _ in }) -> Bool {
+        guard copy(item, plainText: plainText) else { return false }
+        inject(into: target, prepareForInjection: prepareForInjection, onInjected: onInjected)
+        return true
     }
 
-    /// Pastes raw text (merged multi-selection, edited text, new text items).
-    public func pasteRawText(_ text: String,
-                             into target: NSRunningApplication?,
-                             prepareForInjection: @escaping () -> Void) {
-        copyRawText(text)
-        inject(into: target, prepareForInjection: prepareForInjection)
+    @discardableResult
+    public func pasteRawText(_ text: String, into target: NSRunningApplication?,
+                             prepareForInjection: @escaping () -> Void, onInjected: @escaping (Int) -> Void = { _ in }) -> Bool {
+        guard copyRawText(text) else { return false }
+        inject(into: target, prepareForInjection: prepareForInjection, onInjected: onInjected)
+        return true
     }
 
-    private func inject(into target: NSRunningApplication?, prepareForInjection: @escaping () -> Void) {
+    private func inject(into target: NSRunningApplication?, prepareForInjection: () -> Void,
+                        onInjected: @escaping (Int) -> Void) {
+        let pasteboard = monitor.pasteboard
+        let version = pasteboard.changeCount
         prepareForInjection()
-
+        guard let target, !target.isTerminated else { return }
         guard isAccessibilityGranted else {
             requestAccessibilityPermission()
-            return // content is already on the pasteboard (copy-only fallback)
+            return
         }
-
-        target?.activate(options: [.activateAllWindows])
+        target.activate(options: [.activateAllWindows])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            PasteService.injectCommandV()
+            guard target.isActive, pasteboard.changeCount == version,
+                  Self.injectCommandV() else { return }
+            onInjected(version)
         }
     }
 
-    public static func injectCommandV() {
+    /// A delayed preload must never overwrite a newer copy or a changed queue.
+    public func advance(_ stack: StackEngine, pasted ids: Set<UUID>, version: Int, target: NSRunningApplication?) {
+        guard stack.items.contains(where: { ids.contains($0.id) }) else { return }
+        stack.remove(ids: ids)
+        guard let next = stack.next else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, stack.next == next, target?.isActive == true,
+                  self.monitor.pasteboard.changeCount == version else { return }
+            self.writeToPasteboard(next)
+        }
+    }
+
+    private static func injectCommandV() -> Bool {
         let source = CGEventSource(stateID: .hidSystemState)
         let keyCode = CGKeyCode(9) // kVK_ANSI_V
-        let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else { return false }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
     // MARK: - Pasteboard serialisation
 
-    public func writeToPasteboard(_ item: ClipItemDTO) {
-        let pasteboard = NSPasteboard.general
+    private func write(_ objects: [NSPasteboardWriting]) -> Bool {
+        guard !objects.isEmpty else { return false }
+        let pasteboard = monitor.pasteboard
         pasteboard.clearContents()
+        let success = pasteboard.writeObjects(objects)
+        monitor.suppressCurrentPasteboardState()
+        return success
+    }
 
+    /// Prepare the full content before clearing the user's clipboard.
+    @discardableResult
+    public func writeToPasteboard(_ item: ClipItemDTO, plainText: Bool = false) -> Bool {
+        guard let item = store.item(id: item.id) else { return false }
+        if plainText, item.type != .image {
+            guard let text = store.fullText(for: item) else { return false }
+            return copyRawText(text)
+        }
         switch item.type {
-        case .image:
-            if let data = store.payloadData(for: item) {
-                pasteboard.setData(data, forType: .png)
+        case .image, .richText:
+            let output = NSPasteboardItem()
+            guard let data = store.payloadData(for: item),
+                  output.setData(data, forType: item.type == .image ? .png : .rtf) else { return false }
+            if item.type == .richText, let text = store.fullText(for: item) {
+                output.setString(text, forType: .string)
             }
-        case .richText:
-            if let data = store.payloadData(for: item) {
-                pasteboard.setData(data, forType: .rtf)
-            }
-            if let text = store.fullText(for: item) {
-                pasteboard.setString(text, forType: .string)
-            }
+            return write([output])
         case .fileURL:
-            let paths = (store.fullText(for: item) ?? item.previewText)
-                .components(separatedBy: .newlines).filter { !$0.isEmpty }
-            let urls = paths.map { URL(fileURLWithPath: $0) } as [NSURL]
-            if !urls.isEmpty {
-                pasteboard.writeObjects(urls)
-            }
+            guard let text = store.fullText(for: item) else { return false }
+            let paths = text.split(separator: "\n")
+            guard paths.allSatisfy({ $0.hasPrefix("/") }) else { return false }
+            return write(paths.map { URL(fileURLWithPath: String($0)) as NSURL })
         case .text, .link, .color:
-            if let text = store.fullText(for: item) {
-                pasteboard.setString(text, forType: .string)
-            }
+            guard let text = store.fullText(for: item) else { return false }
+            return copyRawText(text)
         }
     }
 }

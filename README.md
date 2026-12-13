@@ -14,6 +14,8 @@ grep '\.dmg$' SHA256SUMS | shasum -a 256 -c
 
 ## 构建和发布
 
+运行 `swift run -c release ClipDeckChecks` 检查去重、编辑、搜索、清理和粘贴。检查使用临时数据库和独立剪贴板，发布流水线会在打包前执行同样的检查。
+
 - 本地开发运行 `Scripts/build-app.sh`，生成 `ClipDeck.app`。
 - 在 GitHub Actions 的 **Release ClipDeck** 里手动运行并输入版本号，可以先生成可下载的构建产物。
 - 在已包含发布工作流的提交上推送版本标签，会构建 Universal 应用、校验产物并发布 GitHub Release。常用标签为 `v0.1.0`、`v0.2.0-beta.1` 和 `v0.2.0-rc.1`。发布说明由 GitHub 生成。

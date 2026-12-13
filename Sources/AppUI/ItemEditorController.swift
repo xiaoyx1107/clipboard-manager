@@ -81,8 +81,8 @@ public final class ItemEditorController: NSObject {
         let text = currentText
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if let item {
-            viewModel.updateText(id: item.id, text: text)
-            self.item = viewModel.store.item(id: item.id) ?? item
+            guard let saved = viewModel.updateText(id: item.id, text: text) else { return false }
+            self.item = saved
         } else {
             self.item = viewModel.createTextItem(text: text)
         }

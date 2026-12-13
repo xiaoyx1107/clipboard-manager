@@ -9,12 +9,13 @@ public final class ClipboardMonitor {
     public enum CaptureError: Error { case nothingUsable }
 
     private let store: ClipStore
+    let pasteboard: NSPasteboard
     private var timer: Timer?
     private var lastChangeCount: Int
     private var exclusionRules: ExclusionRules
 
-    /// changeCount values produced by our own writes; skipped on next tick.
-    private var suppressedChangeCounts: Set<Int> = []
+    private var captureTask: Task<Void, Never>?
+    public var onRecord: (() -> Void)?
 
     /// When paused, pasteboard changes are consumed but not recorded.
     public var isPaused = UserDefaults.standard.bool(forKey: "recordingPaused")
@@ -23,9 +24,10 @@ public final class ClipboardMonitor {
         didSet { if timer != nil { stop(); start() } }
     }
 
-    public init(store: ClipStore) {
+    public init(store: ClipStore, pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
         self.store = store
-        lastChangeCount = NSPasteboard.general.changeCount
+        lastChangeCount = pasteboard.changeCount
         exclusionRules = ExclusionRules.loadFromDefaults()
     }
 
@@ -45,16 +47,14 @@ public final class ClipboardMonitor {
 
     /// Marks the current pasteboard state as self-produced so the next tick skips it.
     public func suppressCurrentPasteboardState() {
-        suppressedChangeCounts.insert(NSPasteboard.general.changeCount)
+        lastChangeCount = pasteboard.changeCount
     }
 
     public func tick() {
-        let pasteboard = NSPasteboard.general
         let count = pasteboard.changeCount
         guard count != lastChangeCount else { return }
         lastChangeCount = count
 
-        if suppressedChangeCounts.remove(count) != nil { return }
         guard !isPaused else { return }
 
         exclusionRules = ExclusionRules.loadFromDefaults()
@@ -62,14 +62,27 @@ public final class ClipboardMonitor {
         let bundleID = frontmost?.bundleIdentifier
         guard exclusionRules.shouldRecord(pasteboard: pasteboard, sourceBundleID: bundleID) else { return }
 
-        do {
-            let newItem = try ClipboardMonitor.capture(from: pasteboard,
-                                                       sourceBundleID: bundleID,
-                                                       sourceAppName: frontmost?.localizedName)
-            try store.recordItem(newItem)
-        } catch {
-            // Unreadable or empty flavours are ignored by design.
+        guard let snapshot = try? Self.snapshot(from: pasteboard, sourceBundleID: bundleID,
+                                                sourceAppName: frontmost?.localizedName),
+              pasteboard.changeCount == count else { return }
+        // Take the pasteboard snapshot immediately, then process copies in arrival order.
+        let previous = captureTask
+        captureTask = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            do {
+                let item = try await Task.detached { try Self.normalize(snapshot) }.value
+                try await self.store.recordCapture(item)
+                self.onRecord?()
+            } catch {
+                NSLog("ClipDeck could not save clipboard item: %@", error.localizedDescription)
+            }
         }
+    }
+
+    /// Wait for the copies already observed before an explicit clear.
+    public func finishPendingCaptures() async {
+        await captureTask?.value
     }
 
     // MARK: - Capture & classification
@@ -77,6 +90,11 @@ public final class ClipboardMonitor {
     public static func capture(from pasteboard: NSPasteboard,
                                sourceBundleID: String?,
                                sourceAppName: String?) throws -> ClipStore.NewItem {
+        try normalize(snapshot(from: pasteboard, sourceBundleID: sourceBundleID, sourceAppName: sourceAppName))
+    }
+
+    private static func snapshot(from pasteboard: NSPasteboard, sourceBundleID: String?,
+                                 sourceAppName: String?) throws -> ClipStore.NewItem {
         // 1. File URLs take precedence (Finder copies carry both file URLs and text).
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL], !urls.isEmpty {
@@ -92,13 +110,12 @@ public final class ClipboardMonitor {
         }
 
         // 2. Images: prefer PNG, otherwise convert TIFF.
-        if let png = pasteboard.data(forType: .png) {
-            return imageItem(data: png, ext: "png", sourceBundleID: sourceBundleID, sourceAppName: sourceAppName)
-        }
-        if let tiff = pasteboard.data(forType: .tiff),
-           let bitmap = NSBitmapImageRep(data: tiff),
-           let png = bitmap.representation(using: .png, properties: [:]) {
-            return imageItem(data: png, ext: "png", sourceBundleID: sourceBundleID, sourceAppName: sourceAppName)
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = pasteboard.data(forType: type) {
+                return ClipStore.NewItem(type: .image, plainText: nil, previewText: "图片",
+                                         payload: data, uti: type.rawValue,
+                                         sourceBundleID: sourceBundleID, sourceAppName: sourceAppName)
+            }
         }
 
         // 3. Rich text (kept as external payload so pasting preserves formatting).
@@ -126,8 +143,13 @@ public final class ClipboardMonitor {
         throw CaptureError.nothingUsable
     }
 
-    private static func imageItem(data: Data, ext: String,
-                                  sourceBundleID: String?, sourceAppName: String?) -> ClipStore.NewItem {
+    private nonisolated static func normalize(_ item: ClipStore.NewItem) throws -> ClipStore.NewItem {
+        guard item.type == .image, var data = item.payload else { return item }
+        if item.uti == "public.tiff" {
+            guard let bitmap = NSBitmapImageRep(data: data),
+                  let png = bitmap.representation(using: .png, properties: [:]) else { throw CaptureError.nothingUsable }
+            data = png
+        }
         var preview = "图片"
         if let image = NSImage(data: data) {
             preview = String(format: "图片 %.0f × %.0f", image.size.width, image.size.height)
@@ -136,8 +158,8 @@ public final class ClipboardMonitor {
             type: .image,
             plainText: nil,
             previewText: preview,
-            payload: data, payloadExtension: ext, uti: "public.png",
-            sourceBundleID: sourceBundleID, sourceAppName: sourceAppName
+            payload: data, payloadExtension: "png", uti: "public.png",
+            sourceBundleID: item.sourceBundleID, sourceAppName: item.sourceAppName
         )
     }
 }

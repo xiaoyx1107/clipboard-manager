@@ -8,6 +8,7 @@ import SwiftUI
 /// wrappers so it builds with Command Line Tools.
 public struct HistoryView: View {
     @ObservedObject var viewModel: HistoryViewModel
+    @ObservedObject private var stack: StackEngine
     let panelController: PanelController
 
     /// Distance from the panel edge to the first card.
@@ -19,6 +20,7 @@ public struct HistoryView: View {
 
     public init(viewModel: HistoryViewModel, panelController: PanelController) {
         self.viewModel = viewModel
+        self.stack = viewModel.stack
         self.panelController = panelController
     }
 
@@ -34,7 +36,7 @@ public struct HistoryView: View {
         counted {
             VStack(spacing: 0) {
                 toolbar.frame(height: Self.toolbarHeight)
-                if !viewModel.stack.isEmpty { stackBar }
+                if !stack.isEmpty { stackBar }
                 cardStrip
             }
         }
@@ -246,9 +248,9 @@ public struct HistoryView: View {
         HStack(spacing: 10) {
             Image(systemName: "square.stack.3d.up.fill")
                 .foregroundStyle(.orange)
-            Text("粘贴队列 · \(viewModel.stack.items.count) 项")
+            Text("粘贴队列 · \(stack.items.count) 项")
                 .font(.system(size: 13, weight: .medium))
-            if let next = viewModel.stack.next {
+            if let next = stack.next {
                 Text("下一项：\(next.previewText)")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)

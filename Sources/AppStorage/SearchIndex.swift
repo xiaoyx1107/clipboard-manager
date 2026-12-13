@@ -1,17 +1,41 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
 /// SQLite FTS5 full-text index mirroring CoreData content.
 /// Updated after each successful CoreData save.
 public final class SearchIndex: @unchecked Sendable {
-    struct Entry: Equatable, Sendable {
+    struct Entry: Sendable {
         let text: String
         let app: String
+
+        // Bound the background snapshot even if many items have large external bodies.
+        var fingerprint: SHA256.Digest {
+            var hash = SHA256()
+            hash.update(data: Data(text.utf8))
+            hash.update(data: Data([0]))
+            hash.update(data: Data(app.utf8))
+            return hash.finalize()
+        }
     }
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private let path: String
     private var db: OpaquePointer?
+
+    static func open(in directory: URL) throws -> SearchIndex {
+        do {
+            return try SearchIndex(directory: directory)
+        } catch let error as NSError where error.domain == "ClipDeck.SearchIndex"
+            && [Int(SQLITE_CORRUPT), Int(SQLITE_NOTADB)].contains(error.code) {
+            // Only discard the derived index on confirmed corruption, never on a lock or I/O error.
+            for suffix in ["-wal", "-shm", "-journal", ""] {
+                let file = directory.appendingPathComponent("search.sqlite" + suffix)
+                if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            }
+            return try SearchIndex(directory: directory)
+        }
+    }
 
     public convenience init(directory: URL) throws {
         try self.init(path: directory.appendingPathComponent("search.sqlite").path,
@@ -44,7 +68,7 @@ public final class SearchIndex: @unchecked Sendable {
 
     private func databaseError() -> NSError {
         let message = sqlite3_errmsg(db).map { String(cString: $0) } ?? "unknown sqlite error"
-        return NSError(domain: "ClipDeck.SearchIndex", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
+        return NSError(domain: "ClipDeck.SearchIndex", code: Int(sqlite3_errcode(db)), userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     private static func bind(_ value: String, to statement: OpaquePointer?, at column: Int32) {
@@ -57,28 +81,52 @@ public final class SearchIndex: @unchecked Sendable {
         return String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
     }
 
-    public func upsert(itemID: UUID, text: String, app: String) {
-        delete(itemID: itemID)
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "INSERT INTO item_fts (text, app, item_id) VALUES (?, ?, ?)", -1, &stmt, nil) == SQLITE_OK else { return }
-        Self.bind(text, to: stmt, at: 1)
-        Self.bind(app, to: stmt, at: 2)
-        Self.bind(itemID.uuidString, to: stmt, at: 3)
-        sqlite3_step(stmt)
+    public func upsert(itemID: UUID, text: String, app: String, inserting: Bool = false) {
+        do {
+            if !inserting {
+                try execute("BEGIN IMMEDIATE")
+                try remove([itemID])
+            }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "INSERT INTO item_fts (text, app, item_id) VALUES (?, ?, ?)", -1, &stmt, nil) == SQLITE_OK
+            else { throw databaseError() }
+            Self.bind(text, to: stmt, at: 1)
+            Self.bind(app, to: stmt, at: 2)
+            Self.bind(itemID.uuidString, to: stmt, at: 3)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw databaseError() }
+            if !inserting { try execute("COMMIT") }
+        } catch {
+            if !inserting { try? execute("ROLLBACK") }
+            NSLog("ClipDeck index update failed: %@", error.localizedDescription)
+        }
     }
 
-    public func delete(itemID: UUID) {
+    public func delete(itemID: UUID) { delete(itemIDs: [itemID]) }
+
+    func delete(itemIDs: [UUID]) {
+        do { try remove(itemIDs) }
+        catch { NSLog("ClipDeck index deletion failed: %@", error.localizedDescription) }
+    }
+
+    private func remove(_ ids: [UUID]) throws {
+        guard !ids.isEmpty else { return }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "DELETE FROM item_fts WHERE item_id = ?", -1, &stmt, nil) == SQLITE_OK else { return }
-        Self.bind(itemID.uuidString, to: stmt, at: 1)
-        sqlite3_step(stmt)
+        let sql = "DELETE FROM item_fts WHERE item_id IN (\(placeholders))"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw databaseError() }
+        for (offset, id) in ids.enumerated() { Self.bind(id.uuidString, to: stmt, at: Int32(offset + 1)) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw databaseError() }
+    }
+
+    func reader() throws -> SearchIndex {
+        try SearchIndex(path: path, flags: SQLITE_OPEN_READONLY)
     }
 
     /// Uses a separate connection so the snapshot can be read off the main actor.
-    func itemsNeedingRepair(expected: [UUID: Entry]) throws -> Set<UUID> {
-        let reader = try SearchIndex(path: path, flags: SQLITE_OPEN_READONLY)
+    func itemsNeedingRepair(expected: [UUID: SHA256.Digest]) throws -> (missing: Set<UUID>, changed: Set<UUID>) {
+        let reader = try reader()
         var missing = expected
         var changed: Set<UUID> = []
         var stmt: OpaquePointer?
@@ -88,11 +136,11 @@ public final class SearchIndex: @unchecked Sendable {
         while true {
             switch sqlite3_step(stmt) {
             case SQLITE_DONE:
-                return changed.union(missing.keys)
+                return (Set(missing.keys), changed)
             case SQLITE_ROW:
                 guard let id = UUID(uuidString: Self.text(in: stmt, at: 0)) else { continue }
                 let row = Entry(text: Self.text(in: stmt, at: 1), app: Self.text(in: stmt, at: 2))
-                if missing.removeValue(forKey: id) != row { changed.insert(id) }
+                if missing.removeValue(forKey: id) != row.fingerprint { changed.insert(id) }
             default:
                 throw reader.databaseError()
             }
@@ -100,7 +148,7 @@ public final class SearchIndex: @unchecked Sendable {
     }
 
     /// Prefix-matching AND query. Each user token becomes `"token"*`; tokens are ANDed.
-    public func search(_ query: String, limit: Int? = 200) -> [UUID] {
+    public func search(_ query: String, limit: Int? = 200, newestFirst: Bool = false) -> [UUID] {
         let tokens = query
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
@@ -110,11 +158,13 @@ public final class SearchIndex: @unchecked Sendable {
 
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        let sql = "SELECT item_id FROM item_fts WHERE item_fts MATCH ?" + (limit.map { " LIMIT \($0)" } ?? "")
+        let order = newestFirst ? " ORDER BY rowid DESC" : ""
+        let sql = "SELECT item_id FROM item_fts WHERE item_fts MATCH ?" + order + (limit.map { " LIMIT \($0)" } ?? "")
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         Self.bind(match, to: stmt, at: 1)
         var result: [UUID] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
+            if result.count % 256 == 0, Task.isCancelled { return [] }
             if let uuid = UUID(uuidString: Self.text(in: stmt, at: 0)) { result.append(uuid) }
         }
         return result

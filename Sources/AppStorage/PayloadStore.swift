@@ -26,6 +26,8 @@ public struct PayloadStore: Sendable {
     }
 
     public func remove(path: String) {
-        try? FileManager.default.removeItem(atPath: path)
+        let url = URL(fileURLWithPath: path)
+        guard url.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 }

@@ -71,6 +71,7 @@ public final class HistoryViewModel: ObservableObject {
     public let stack: StackEngine
 
     private var searchTask: Task<Void, Never>?
+    private var retentionTask: Task<Void, Never>?
     /// Frontmost app captured when the panel opens; paste target.
     public var targetApp: NSRunningApplication?
 
@@ -78,14 +79,14 @@ public final class HistoryViewModel: ObservableObject {
         self.store = store
         monitor = ClipboardMonitor(store: store)
         pasteService = PasteService(store: store, monitor: monitor)
-        stack = StackEngine(persistURL: try? CoreDataStack.defaultDirectory()
-            .appendingPathComponent("stack.json"))
+        stack = StackEngine(persistURL: store.stack.payloads.directory.deletingLastPathComponent().appendingPathComponent("stack.json"))
         let defaults = UserDefaults.standard
         recordingPaused = defaults.bool(forKey: "recordingPaused")
         let fontSize = defaults.integer(forKey: Self.cardPreviewFontSizeKey)
         cardPreviewFontSize = Self.cardPreviewFontSizes.contains(fontSize) ? fontSize : 13
         monitor.isPaused = recordingPaused
         stack.restore { store.item(id: $0) }
+        monitor.onRecord = { [weak self] in self?.scheduleRetention() }
         refresh()
     }
 
@@ -218,6 +219,7 @@ public final class HistoryViewModel: ObservableObject {
     }
 
     public func refresh() {
+        searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if let collectionID = activeCollectionID {
             items = store.items(in: collectionID)
@@ -226,8 +228,20 @@ public final class HistoryViewModel: ObservableObject {
         } else if trimmed.isEmpty {
             items = store.recent(limit: 500, type: typeFilter, sourceBundleID: sourceFilter, sort: sort)
         } else {
-            items = store.search(trimmed, type: typeFilter, sourceBundleID: sourceFilter, sort: sort, limit: 500)
+            searchTask = Task { [weak self] in
+                guard let self else { return }
+                let results = await self.store.searchHistory(trimmed, type: self.typeFilter,
+                                                             sourceBundleID: self.sourceFilter, sort: self.sort)
+                guard !Task.isCancelled, self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+                self.items = results
+                self.updateSelection()
+            }
+            return
         }
+        updateSelection()
+    }
+
+    private func updateSelection() {
         collections = store.collections()
         pinnedIDs = store.pinnedItemIDs()
         sourceApps = store.sourceApps()
@@ -247,6 +261,7 @@ public final class HistoryViewModel: ObservableObject {
         searchTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
+            self?.searchTask = nil
             self?.refresh()
         }
     }
@@ -302,47 +317,47 @@ public final class HistoryViewModel: ObservableObject {
         guard !targets.isEmpty else { return }
         statusMessage = nil
 
-        if targets.count == 1 {
-            let item = targets[0]
-            pasteService.paste(item, plainText: plainText, into: targetApp, prepareForInjection: hidePanel)
-            stack.consume(id: item.id)
-            preloadNextStackItem()
-        } else {
-            // Batch: merge all text-like items with a blank line between them.
-            let texts = targets.compactMap { store.fullText(for: $0) }
-            for item in targets { store.touch(id: item.id) }
-            if texts.isEmpty {
-                pasteService.paste(targets[0], into: targetApp, prepareForInjection: hidePanel)
-            } else {
-                pasteService.pasteRawText(texts.joined(separator: "\n\n"),
-                                          into: targetApp, prepareForInjection: hidePanel)
-            }
-            for item in targets { stack.consume(id: item.id) }
+        let ids = Set(targets.map(\.id))
+        let target = targetApp
+        let injected: (Int) -> Void = { [weak self] version in
+            guard let self else { return }
+            self.pasteService.advance(self.stack, pasted: ids, version: version, target: target)
         }
+        let copied: Bool
+        if targets.count == 1 {
+            copied = pasteService.paste(targets[0], plainText: plainText, into: target,
+                                        prepareForInjection: hidePanel, onInjected: injected)
+        } else {
+            guard let text = mergedText(targets) else { return }
+            copied = pasteService.pasteRawText(text, into: target, prepareForInjection: hidePanel, onInjected: injected)
+            if copied { for item in targets { store.touch(id: item.id) } }
+        }
+        guard copied else { statusMessage = "无法读取或复制内容"; return }
         multiSelection = []
         refresh()
     }
 
-    /// Puts the next queued item on the pasteboard so consecutive ⌘V works.
-    private func preloadNextStackItem() {
-        guard let next = stack.next else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, !self.stack.isEmpty else { return }
-            self.pasteService.writeToPasteboard(next)
-            self.monitor.suppressCurrentPasteboardState()
+    private func mergedText(_ items: [ClipItemDTO]) -> String? {
+        let texts = items.compactMap { store.fullText(for: $0) }
+        guard texts.count == items.count else {
+            statusMessage = "所选项目中有无法合并为文本的内容"
+            return nil
         }
+        return texts.joined(separator: "\n\n")
     }
 
     public func copySelected(plainText: Bool) {
         let targets = targets
         guard !targets.isEmpty else { return }
+        let copied: Bool
         if targets.count == 1 {
-            pasteService.copy(targets[0], plainText: plainText)
+            copied = pasteService.copy(targets[0], plainText: plainText)
         } else {
-            pasteService.copyRawText(targets.compactMap { store.fullText(for: $0) }.joined(separator: "\n\n"))
+            guard let text = mergedText(targets) else { return }
+            copied = pasteService.copyRawText(text)
         }
-        statusMessage = "已复制到剪贴板"
-        multiSelection = []
+        statusMessage = copied ? "已复制到剪贴板" : "无法读取或复制内容"
+        if copied { multiSelection = [] }
     }
 
     // MARK: - Edit / create
@@ -356,9 +371,13 @@ public final class HistoryViewModel: ObservableObject {
         editHandler?(nil)
     }
 
-    public func updateText(id: UUID, text: String) {
-        store.updateText(id: id, text: text)
+    @discardableResult
+    public func updateText(id: UUID, text: String) -> ClipItemDTO? {
+        guard let item = store.updateText(id: id, text: text) else { return nil }
+        stack.replace(id: id, with: item)
+        if selectedID == id { selectedID = item.id }
         refresh()
+        return item
     }
 
     @discardableResult
@@ -372,6 +391,7 @@ public final class HistoryViewModel: ObservableObject {
             sourceBundleID: "com.clipdeck.app",
             sourceAppName: "ClipDeck"
         ))
+        scheduleRetention()
         refresh()
         return item
     }
@@ -475,18 +495,20 @@ public final class HistoryViewModel: ObservableObject {
     public func deleteSelected() {
         let doomed = targets
         guard !doomed.isEmpty else { return }
-        for item in doomed {
-            store.delete(id: item.id)
-            stack.remove(id: item.id)
-        }
+        stack.remove(ids: store.delete(ids: doomed.map(\.id)))
         multiSelection = []
         refresh()
     }
 
     public func clearHistory() {
-        for item in store.recent(limit: 1_000_000) { store.delete(id: item.id) }
-        stack.clear()
-        refresh()
+        retentionTask?.cancel()
+        retentionTask = nil
+        Task {
+            await monitor.finishPendingCaptures()
+            let removed = await store.pruneHistory(maxItems: nil)
+            stack.remove(ids: removed)
+            refresh()
+        }
     }
 
     public func confirmClearHistory() {
@@ -498,13 +520,29 @@ public final class HistoryViewModel: ObservableObject {
         clearHistory()
     }
 
+    private func scheduleRetention() {
+        guard retentionTask == nil else { return }
+        retentionTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            self?.retentionTask = nil
+            self?.applyHistoryCap()
+        }
+    }
+
     public func applyHistoryCap() {
+        retentionTask?.cancel()
         let defaults = UserDefaults.standard
         let storedCap = defaults.integer(forKey: "maxHistoryItems")
         let cap = storedCap > 0 ? storedCap : 100_000
         let days = defaults.integer(forKey: "retentionDays")
         let olderThan = days > 0 ? Calendar.current.date(byAdding: .day, value: -days, to: Date()) : nil
-        store.pruneHistory(maxItems: cap, olderThan: olderThan)
+        retentionTask = Task {
+            let removed = await store.pruneHistory(maxItems: cap, olderThan: olderThan)
+            if !Task.isCancelled { retentionTask = nil }
+            guard !removed.isEmpty else { return }
+            stack.remove(ids: removed)
+            refresh()
+        }
     }
 }
 
