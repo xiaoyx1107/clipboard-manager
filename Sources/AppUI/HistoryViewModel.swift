@@ -46,7 +46,6 @@ public final class HistoryViewModel: ObservableObject {
     /// Full cards that fit in the strip; Page Up/Down move this many cards.
     var visibleCards = 1
     let scrollMetrics = ScrollMetrics()
-    @Published public var recordingPaused: Bool
     /// The search box is a bare icon until used; true shows the field.
     @Published public var searchExpanded = false
     static let cardPreviewFontSizes = 11...18
@@ -58,8 +57,6 @@ public final class HistoryViewModel: ObservableObject {
         didSet { panelAppearance.save() }
     }
 
-    /// Notified when pause state changes (menu item keeps in sync).
-    public var onRecordingChange: ((Bool) -> Void)?
     /// Opens the editor for an item (nil = new text item); wired by the app delegate.
     public var editHandler: ((ClipItemDTO?) -> Void)?
     /// Opens the settings window; wired by the app delegate.
@@ -67,21 +64,17 @@ public final class HistoryViewModel: ObservableObject {
 
     public let environment: AppEnvironment
     private var store: ClipStore { environment.store }
-    private var monitor: ClipboardMonitor { environment.monitor }
     private var pasteService: PasteService { environment.pasteService }
     private var stack: StackEngine { environment.stack }
 
     private var searchTask: Task<Void, Never>?
-    private var retentionTask: Task<Void, Never>?
 
     public init(environment: AppEnvironment) {
         self.environment = environment
         let defaults = UserDefaults.standard
-        recordingPaused = defaults.bool(forKey: "recordingPaused")
         let fontSize = defaults.integer(forKey: Self.cardPreviewFontSizeKey)
         cardPreviewFontSize = Self.cardPreviewFontSizes.contains(fontSize) ? fontSize : 13
-        monitor.isPaused = recordingPaused
-        monitor.onRecord = { [weak self] in self?.scheduleRetention() }
+        environment.retention.onItemsRemoved = { [weak self] _ in self?.refresh() }
         refresh()
     }
 
@@ -386,22 +379,15 @@ public final class HistoryViewModel: ObservableObject {
             sourceBundleID: "com.clipdeck.app",
             sourceAppName: "ClipDeck"
         ))
-        scheduleRetention()
+        environment.retention.scheduleSoon()
         refresh()
         return item
     }
 
     // MARK: - Recording
 
-    public func setRecordingPaused(_ paused: Bool) {
-        recordingPaused = paused
-        monitor.isPaused = paused
-        UserDefaults.standard.set(paused, forKey: "recordingPaused")
-        onRecordingChange?(paused)
-    }
-
     public func toggleRecording() {
-        setRecordingPaused(!recordingPaused)
+        environment.recording.toggle()
     }
 
     // MARK: - Collections
@@ -496,13 +482,8 @@ public final class HistoryViewModel: ObservableObject {
     }
 
     public func clearHistory() {
-        retentionTask?.cancel()
-        retentionTask = nil
         Task {
-            await monitor.finishPendingCaptures()
-            let removed = await store.pruneHistory(maxItems: nil)
-            stack.remove(ids: removed)
-            refresh()
+            await environment.retention.clearAll()
         }
     }
 
@@ -513,31 +494,6 @@ public final class HistoryViewModel: ObservableObject {
             action: "清空"
         ) else { return }
         clearHistory()
-    }
-
-    private func scheduleRetention() {
-        guard retentionTask == nil else { return }
-        retentionTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            self?.retentionTask = nil
-            self?.applyHistoryCap()
-        }
-    }
-
-    public func applyHistoryCap() {
-        retentionTask?.cancel()
-        let defaults = UserDefaults.standard
-        let storedCap = defaults.integer(forKey: "maxHistoryItems")
-        let cap = storedCap > 0 ? storedCap : 100_000
-        let days = defaults.integer(forKey: "retentionDays")
-        let olderThan = days > 0 ? Calendar.current.date(byAdding: .day, value: -days, to: Date()) : nil
-        retentionTask = Task {
-            let removed = await store.pruneHistory(maxItems: cap, olderThan: olderThan)
-            if !Task.isCancelled { retentionTask = nil }
-            guard !removed.isEmpty else { return }
-            stack.remove(ids: removed)
-            refresh()
-        }
     }
 }
 

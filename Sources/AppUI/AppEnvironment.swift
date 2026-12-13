@@ -10,6 +10,8 @@ public final class AppEnvironment {
     public let monitor: ClipboardMonitor
     public let pasteService: PasteService
     public let stack: StackEngine
+    public let recording: RecordingState
+    public let retention: RetentionScheduler
 
     /// Frontmost app captured when the panel opens or a text item is created; paste target.
     public var targetApp: NSRunningApplication?
@@ -20,5 +22,7 @@ public final class AppEnvironment {
         pasteService = PasteService(store: store, monitor: monitor)
         stack = StackEngine(persistURL: store.stack.payloads.directory.deletingLastPathComponent().appendingPathComponent("stack.json"))
         stack.restore { store.item(id: $0) }
+        recording = RecordingState(monitor: monitor)
+        retention = RetentionScheduler(store: store, monitor: monitor, stack: stack)
     }
 }

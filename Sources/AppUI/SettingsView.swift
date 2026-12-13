@@ -6,10 +6,12 @@ import SwiftUI
 public struct SettingsView: View {
     @ObservedObject var settings: SettingsViewModel
     @ObservedObject private var history: HistoryViewModel
+    @ObservedObject private var recording: RecordingState
 
     public init(settings: SettingsViewModel) {
         self.settings = settings
         history = settings.history
+        recording = settings.history.environment.recording
     }
 
     public var body: some View {
@@ -77,8 +79,8 @@ public struct SettingsView: View {
                     Text("1 年").tag(365)
                 }
                 Toggle("自动保存剪贴板内容", isOn: Binding(
-                    get: { !settings.recordingPaused },
-                    set: { settings.recordingPaused = !$0 }
+                    get: { !recording.isPaused },
+                    set: { recording.setPaused(!$0) }
                 ))
             }
 

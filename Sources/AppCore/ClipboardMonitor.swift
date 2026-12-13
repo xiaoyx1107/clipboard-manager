@@ -65,7 +65,11 @@ public final class ClipboardMonitor {
         guard let snapshot = try? Self.snapshot(from: pasteboard, sourceBundleID: bundleID,
                                                 sourceAppName: frontmost?.localizedName),
               pasteboard.changeCount == count else { return }
-        // Take the pasteboard snapshot immediately, then process copies in arrival order.
+        enqueueCapture(snapshot)
+    }
+
+    /// Process snapshots in arrival order.
+    package func enqueueCapture(_ snapshot: ClipStore.NewItem) {
         let previous = captureTask
         captureTask = Task { [weak self] in
             await previous?.value

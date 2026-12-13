@@ -29,7 +29,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var maxHistoryItems: Int {
         didSet {
             UserDefaults.standard.set(maxHistoryItems, forKey: "maxHistoryItems")
-            history.applyHistoryCap()
+            history.environment.retention.applyNow()
         }
     }
 
@@ -37,7 +37,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var retentionDays: Int {
         didSet {
             UserDefaults.standard.set(retentionDays, forKey: "retentionDays")
-            history.applyHistoryCap()
+            history.environment.retention.applyNow()
         }
     }
 
@@ -51,11 +51,6 @@ public final class SettingsViewModel: ObservableObject {
 
     @Published public var ignoreTransient: Bool {
         didSet { UserDefaults.standard.set(ignoreTransient, forKey: "ignoreTransient") }
-    }
-
-    /// Pause is owned by HistoryViewModel so the menu item stays in sync.
-    @Published public var recordingPaused: Bool {
-        didSet { if history.recordingPaused != recordingPaused { history.setRecordingPaused(recordingPaused) } }
     }
 
     /// Panel height as a percentage of the screen (50–100).
@@ -79,7 +74,6 @@ public final class SettingsViewModel: ObservableObject {
         excludedBundleIDs = defaults.string(forKey: "excludedBundleIDs") ?? ""
         ignoreConfidential = defaults.object(forKey: "ignoreConfidential") as? Bool ?? true
         ignoreTransient = defaults.object(forKey: "ignoreTransient") as? Bool ?? true
-        recordingPaused = history.recordingPaused
         let storedHeight = defaults.double(forKey: "panelHeightPercent")
         panelHeightPercent = (25...100).contains(storedHeight) ? storedHeight : 30
         hotkeyLabel = HotkeyManager.Hotkey.load().label

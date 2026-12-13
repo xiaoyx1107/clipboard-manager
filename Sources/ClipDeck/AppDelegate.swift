@@ -2,6 +2,7 @@ import AppCore
 import AppKit
 import AppStorage
 import AppUI
+import Combine
 import SwiftUI
 
 @MainActor
@@ -15,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var pauseMenuItem: NSMenuItem?
+    private var recordingSubscription: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -27,11 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController = PanelController(viewModel: viewModel)
             editor = ItemEditorController(viewModel: viewModel)
             env.monitor.start()
-            viewModel.applyHistoryCap()
-            Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak viewModel] _ in
-                guard UserDefaults.standard.integer(forKey: "retentionDays") > 0 else { return }
-                Task { @MainActor in viewModel?.applyHistoryCap() }
-            }
+            env.retention.applyNow()
+            env.retention.startPeriodic()
 
             Task {
                 if await store.repairSearchIndex(), !viewModel.query.isEmpty {
@@ -41,7 +40,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             viewModel.editHandler = { [weak self] item in self?.editor?.show(item: item) }
             viewModel.openSettingsHandler = { [weak self] in self?.openSettings() }
-            viewModel.onRecordingChange = { [weak self] paused in self?.updatePauseMenu(paused) }
+            recordingSubscription = env.recording.$isPaused.sink { [weak self] paused in
+                self?.updatePauseMenu(paused)
+            }
             settingsViewModel?.onHotkeyChanged = { [weak self] hotkey in
                 self?.registerHotkey(hotkey)
                 self?.updateStatusMenu()
@@ -87,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSMenuItem(title: "退出 ClipDeck", action: #selector(quit), keyEquivalent: "q"),
         ]
         for menuItem in menu.items { menuItem.target = self }
-        updatePauseMenu(viewModel?.recordingPaused ?? false)
+        updatePauseMenu(environment?.recording.isPaused ?? false)
         return menu
     }
 
@@ -114,8 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func toggleRecording() {
-        viewModel?.toggleRecording()
-        settingsViewModel?.recordingPaused = viewModel?.recordingPaused ?? false
+        environment?.recording.toggle()
     }
 
     @objc func openSettings() {

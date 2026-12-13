@@ -9,6 +9,7 @@ import SwiftUI
 public struct HistoryView: View {
     @ObservedObject var viewModel: HistoryViewModel
     @ObservedObject private var stack: StackEngine
+    @ObservedObject private var recording: RecordingState
     let panelController: PanelController
 
     /// Distance from the panel edge to the first card.
@@ -21,6 +22,7 @@ public struct HistoryView: View {
     public init(viewModel: HistoryViewModel, panelController: PanelController) {
         self.viewModel = viewModel
         self.stack = viewModel.environment.stack
+        self.recording = viewModel.environment.recording
         self.panelController = panelController
     }
 
@@ -57,7 +59,7 @@ public struct HistoryView: View {
                 searchControl
                 tabs
                 // Only the paused state is worth showing; recording is the norm.
-                if viewModel.recordingPaused {
+                if recording.isPaused {
                     Button { viewModel.toggleRecording() } label: {
                         HStack(spacing: 6) {
                             Circle().fill(Color.orange).frame(width: 8, height: 8)
@@ -221,7 +223,7 @@ public struct HistoryView: View {
                 Button("清除筛选") { viewModel.clearFilters() }
             }
             Divider()
-            Button(viewModel.recordingPaused ? "恢复记录" : "暂停记录") { viewModel.toggleRecording() }
+            Button(recording.isPaused ? "恢复记录" : "暂停记录") { viewModel.toggleRecording() }
             Button("清空全部历史…", role: .destructive) { viewModel.confirmClearHistory() }
             Button("设置…") { viewModel.openSettingsHandler?() }
             Divider()
@@ -316,12 +318,12 @@ public struct HistoryView: View {
     }
 
     private var emptyTitle: String {
-        if viewModel.recordingPaused { return "记录已暂停" }
+        if recording.isPaused { return "记录已暂停" }
         return viewModel.query.isEmpty ? "暂无剪贴板历史" : "没有匹配结果"
     }
 
     private var emptyDescription: String {
-        if viewModel.recordingPaused { return "点击「已暂停」恢复记录后，新复制的内容会出现在这里。" }
+        if recording.isPaused { return "点击「已暂停」恢复记录后，新复制的内容会出现在这里。" }
         return viewModel.query.isEmpty ? "复制任意内容后，它会出现在这里。" : "换个关键词或筛选条件试试。"
     }
 

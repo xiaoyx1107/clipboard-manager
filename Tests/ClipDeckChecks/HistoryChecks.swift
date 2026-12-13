@@ -80,6 +80,26 @@ struct HistoryChecks {
         _ = await store.pruneHistory(maxItems: nil)
         check(store.recent().isEmpty && store.pinnedItemIDs().isEmpty && store.searchIndex.search("beta").isEmpty,
               "clear removes records, pins and search entries")
+
+        let scheduler = RetentionScheduler(store: store, monitor: monitor, stack: stack)
+        let pinned = try record("pinned")
+        let expired = try record("expired")
+        let latest = try record("latest")
+        store.pin(itemID: pinned.id, to: board.id)
+        stack.clear()
+        stack.add([pinned, expired, latest])
+        var removedIDs: Set<UUID> = []
+        scheduler.onItemsRemoved = { removedIDs = $0 }
+        await scheduler.applyNow(cap: 1, retentionDays: 0).value
+        check(removedIDs == [expired.id] && store.recent().map(\.id) == [latest.id, pinned.id],
+              "scheduler cap preserves pinned items")
+        check(stack.items.map(\.id) == [pinned.id, latest.id], "scheduler removes deleted items from stack")
+
+        monitor.enqueueCapture(.init(type: .text, plainText: "pending", previewText: "pending"))
+        await scheduler.clearAll()
+        check(removedIDs.count == 3 && store.recent().isEmpty && stack.isEmpty,
+              "clear waits for pending captures and clears history and stack")
+
         for index in 0..<1250 {
             let marker = index <= 500 ? "oldgroup" : "other"
             _ = try record("shared \(marker) item\(index)")
