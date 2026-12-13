@@ -9,6 +9,7 @@ import SwiftUI
 /// Captures the frontmost app on show so PasteService knows where to inject ⌘V.
 @MainActor
 public final class PanelController: NSObject, NSWindowDelegate {
+    let layout = PanelLayout()
     private let panel: NSPanel
     private let viewModel: HistoryViewModel
     private var eventMonitor: Any?
@@ -57,7 +58,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
 
     /// Development aid (benchmark, previews): the never-shown panel carries its
     /// own copy of the content, which would otherwise report its geometry to the
-    /// same view model. Leaves the panel without content; never for normal runs.
+    /// same layout. Leaves the panel without content; never for normal runs.
     func detachContent() {
         panel.contentView = nil
     }
@@ -177,7 +178,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
             return MainActor.assumeIsolated {
                 guard self.panel.isKeyWindow else { return event }
                 let handled = event.type == .scrollWheel
-                    ? self.viewModel.scrollMetrics.scrollWithGesture(event)
+                    ? self.layout.scrollMetrics.scrollWithGesture(event)
                     : self.handleKey(event)
                 return handled ? nil : event
             }
@@ -221,8 +222,8 @@ public final class PanelController: NSObject, NSWindowDelegate {
         case 125, 126: return true // The history has one row.
         case 115: vm.selectFirst(); return true                         // Home, fn+←
         case 119: vm.selectLast(); return true                          // End, fn+→
-        case 116: vm.moveSelection(byPage: -1); return true             // Page Up, fn+↑
-        case 121: vm.moveSelection(byPage: 1); return true              // Page Down, fn+↓
+        case 116: vm.moveSelection(byPage: -1, pageSize: layout.visibleCards); return true             // Page Up, fn+↑
+        case 121: vm.moveSelection(byPage: 1, pageSize: layout.visibleCards); return true              // Page Down, fn+↓
         default:
             break
         }

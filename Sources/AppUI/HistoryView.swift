@@ -280,7 +280,7 @@ public struct HistoryView: View {
         GeometryReader { geometry in
             let side = Self.side(forStripHeight: geometry.size.height)
             let visibleCards = max(1, Int((geometry.size.width + Self.spacing) / (side + Self.spacing)))
-            let metrics = viewModel.scrollMetrics
+            let metrics = panelController.layout.scrollMetrics
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: Self.spacing) {
                     ForEach(viewModel.items) { item in
@@ -302,7 +302,7 @@ public struct HistoryView: View {
                 items: viewModel.items, side: side
             ))
             .onChange(of: visibleCards, initial: true) { _, count in
-                viewModel.visibleCards = count
+                panelController.layout.visibleCards = count
             }
             .overlay {
                 if viewModel.items.isEmpty {

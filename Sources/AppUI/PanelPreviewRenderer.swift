@@ -202,7 +202,8 @@ public enum PanelPreviewRenderer {
     private static func runBenchmark(sample: HistoryViewModel, host: NSHostingView<HistoryView>,
                                     window: NSWindow, scratch: URL) async {
         try? await Task.sleep(nanoseconds: 1_500_000_000)
-        print("size \(Int(host.bounds.width))x\(Int(host.bounds.height)), visible cards \(sample.visibleCards), items \(sample.items.count)")
+        let layout = host.rootView.panelController.layout
+        print("size \(Int(host.bounds.width))x\(Int(host.bounds.height)), visible cards \(layout.visibleCards), items \(sample.items.count)")
 
         // A 1 ms timer on the main thread: the longest gap between ticks after
         // a step, plus the main thread's own CPU time for the step. The gap
@@ -265,7 +266,7 @@ public enum PanelPreviewRenderer {
         print("timer noise \(String(format: "%.1f", tickNoise)) ms")
 
         // Start at the viewport edge and sample the scroll position after each press.
-        sample.moveSelection(by: sample.visibleCards - 1)
+        sample.moveSelection(by: layout.visibleCards - 1)
         var trace: [String] = []
         for _ in 0..<4 {
             sample.moveSelection(by: 1)
