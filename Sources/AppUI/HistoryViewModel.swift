@@ -21,7 +21,7 @@ public final class HistoryViewModel: ObservableObject {
         get { selection.multiSelection }
         set { selection.multiSelection = newValue }
     }
-    @Published public var collections: [CollectionDTO] = []
+    public var collections: [CollectionDTO] { environment.collections.collections }
     @Published public var sourceApps: [SourceAppDTO] = []
     @Published public var activeCollectionID: UUID? // nil = whole history
     @Published public var pinnedIDs: Set<UUID> = []
@@ -45,18 +45,32 @@ public final class HistoryViewModel: ObservableObject {
     private var pasteService: PasteService { environment.pasteService }
     private var stack: StackEngine { environment.stack }
 
+    private var collectionSubscription: AnyCancellable?
     private var searchTask: Task<Void, Never>?
 
     public init(environment: AppEnvironment) {
         self.environment = environment
         environment.retention.onItemsRemoved = { [weak self] _ in self?.refresh() }
-        refresh()
+        collectionSubscription = environment.collections.didChange.sink { [weak self] selectedID in
+            guard let self else { return }
+            if let selectedID { self.activeCollectionID = selectedID }
+            self.reloadItems()
+        }
+        reloadItems()
     }
 
     // MARK: - Loading
 
     public func refresh() {
+        environment.collections.reload()
+        reloadItems()
+    }
+
+    private func reloadItems() {
         searchTask?.cancel()
+        if let id = activeCollectionID, !collections.contains(where: { $0.id == id }) {
+            activeCollectionID = nil
+        }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if let collectionID = activeCollectionID {
             items = store.items(in: collectionID)
@@ -79,7 +93,6 @@ public final class HistoryViewModel: ObservableObject {
     }
 
     private func updateSelection() {
-        collections = store.collections()
         pinnedIDs = store.pinnedItemIDs()
         sourceApps = store.sourceApps()
         media.prune(keeping: Set(items.map(\.id)))
@@ -243,54 +256,19 @@ public final class HistoryViewModel: ObservableObject {
 
     public func togglePinSelected() {
         guard let item = selectedItem else { return }
-        let collection = activeCollectionID.flatMap { id in collections.first { $0.id == id } }
-            ?? defaultCollection()
-        if pinnedIDs.contains(item.id), collections.contains(where: { $0.id == collection.id }) {
-            store.unpin(itemID: item.id, from: collection.id)
+        let collection = collections.first { $0.id == activeCollectionID } ?? collections.first
+        if let collection, pinnedIDs.contains(item.id) {
+            environment.collections.unpin(itemID: item.id, from: collection.id)
             statusMessage = "已取消收藏"
         } else {
-            store.pin(itemID: item.id, to: collection.id)
-            statusMessage = "已收藏到「\(collection.name)」"
+            let target = environment.collections.pin(itemID: item.id, to: collection)
+            statusMessage = "已收藏到「\(target.name)」"
         }
-        refresh()
-    }
-
-    private func defaultCollection() -> CollectionDTO {
-        if let existing = collections.first { return existing }
-        return store.createCollection(name: "收藏")
     }
 
     public func deleteActiveCollection() {
         guard let id = activeCollectionID else { return }
-        store.deleteCollection(id: id) // history items are preserved
-        activeCollectionID = nil
-        refresh()
-    }
-
-    /// Creates a collection from a prompt and switches to its tab.
-    public func promptNewCollection() {
-        guard let name = NamePrompt.ask(title: "新建收藏夹", prompt: "输入名称") else { return }
-        let collection = store.createCollection(name: name)
-        activeCollectionID = collection.id
-        refresh()
-    }
-
-    public func promptRename(collection: CollectionDTO) {
-        guard let name = NamePrompt.ask(title: "重命名收藏夹", prompt: "输入名称",
-                                        defaultText: collection.name) else { return }
-        store.renameCollection(id: collection.id, name: name)
-        refresh()
-    }
-
-    public func confirmDelete(collection: CollectionDTO) {
-        guard NamePrompt.confirm(
-            title: "删除收藏夹「\(collection.name)」？",
-            message: "里面的剪贴板记录不会被删除，仍保留在全部历史中。",
-            action: "删除"
-        ) else { return }
-        store.deleteCollection(id: collection.id)
-        if activeCollectionID == collection.id { activeCollectionID = nil }
-        refresh()
+        environment.collections.delete(id: id)
     }
 
     /// True when any filter deviates from the default.
@@ -331,18 +309,7 @@ public final class HistoryViewModel: ObservableObject {
     }
 
     public func clearHistory() {
-        Task {
-            await environment.retention.clearAll()
-        }
-    }
-
-    public func confirmClearHistory() {
-        guard NamePrompt.confirm(
-            title: "清空全部历史？",
-            message: "所有剪贴板记录都会被删除，收藏夹里的内容也会一并移除。此操作无法撤销。",
-            action: "清空"
-        ) else { return }
-        clearHistory()
+        Task { await environment.retention.clearAll() }
     }
 }
 

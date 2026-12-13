@@ -1,4 +1,5 @@
 import AppKit
+import AppStorage
 
 /// Modal text-input prompt (NSAlert + text field), used for naming collections.
 @MainActor
@@ -28,5 +29,38 @@ enum NamePrompt {
         alert.addButton(withTitle: action)
         alert.addButton(withTitle: "取消")
         return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
+/// Keep the panel’s modal prompts together, separate from history queries and actions.
+extension HistoryViewModel {
+    /// Creates a collection from a prompt and switches to its tab.
+    public func promptNewCollection() {
+        guard let name = NamePrompt.ask(title: "新建收藏夹", prompt: "输入名称") else { return }
+        environment.collections.create(name: name, select: true)
+    }
+
+    public func promptRename(collection: CollectionDTO) {
+        guard let name = NamePrompt.ask(title: "重命名收藏夹", prompt: "输入名称",
+                                        defaultText: collection.name) else { return }
+        environment.collections.rename(id: collection.id, name: name)
+    }
+
+    public func confirmDelete(collection: CollectionDTO) {
+        guard NamePrompt.confirm(
+            title: "删除收藏夹「\(collection.name)」？",
+            message: "里面的剪贴板记录不会被删除，仍保留在全部历史中。",
+            action: "删除"
+        ) else { return }
+        environment.collections.delete(id: collection.id)
+    }
+
+    public func confirmClearHistory() {
+        guard NamePrompt.confirm(
+            title: "清空全部历史？",
+            message: "所有剪贴板记录都会被删除，收藏夹里的内容也会一并移除。此操作无法撤销。",
+            action: "清空"
+        ) else { return }
+        clearHistory()
     }
 }

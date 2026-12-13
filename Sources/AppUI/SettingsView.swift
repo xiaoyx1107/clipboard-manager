@@ -10,8 +10,8 @@ public struct SettingsView: View {
 
     public init(settings: SettingsViewModel) {
         self.settings = settings
-        preferences = settings.history.environment.preferences
-        recording = settings.history.environment.recording
+        preferences = settings.environment.preferences
+        recording = settings.environment.recording
     }
 
     public var body: some View {
@@ -129,10 +129,10 @@ public struct SettingsView: View {
 
             Section("权限") {
                 LabeledContent("辅助功能（模拟粘贴）") {
-                    if settings.history.environment.pasteService.isAccessibilityGranted {
+                    if settings.environment.pasteService.isAccessibilityGranted {
                         Label("已授权", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     } else {
-                        Button("去授权") { settings.history.environment.pasteService.requestAccessibilityPermission() }
+                        Button("去授权") { settings.environment.pasteService.requestAccessibilityPermission() }
                     }
                 }
                 Text("未授权时自动降级为「仅复制」，可手动 ⌘V 粘贴。")
@@ -144,7 +144,9 @@ public struct SettingsView: View {
         .frame(width: 520, height: 620)
         .confirmationDialog("确定清空全部剪贴板历史？此操作不可撤销。",
                             isPresented: $settings.showClearConfirmation, titleVisibility: .visible) {
-            Button("清空历史", role: .destructive) { settings.history.clearHistory() }
+            Button("清空历史", role: .destructive) {
+                Task { await settings.environment.retention.clearAll() }
+            }
             Button("取消", role: .cancel) {}
         }
     }

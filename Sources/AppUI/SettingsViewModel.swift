@@ -9,7 +9,7 @@ import ServiceManagement
 /// SwiftUIMacros plugin, which is absent from Command Line Tools).
 @MainActor
 public final class SettingsViewModel: ObservableObject {
-    public let history: HistoryViewModel
+    public let environment: AppEnvironment
 
     @Published public var launchAtLogin: Bool {
         didSet {
@@ -24,12 +24,12 @@ public final class SettingsViewModel: ObservableObject {
 
     @Published public var showClearConfirmation = false
     @Published public var newPinboardName = ""
-    @Published public var pinboards: [CollectionDTO] = []
+    @Published public private(set) var pinboards: [CollectionDTO] = []
 
     @Published public var maxHistoryItems: Int {
         didSet {
             UserDefaults.standard.set(maxHistoryItems, forKey: "maxHistoryItems")
-            history.environment.retention.applyNow()
+            environment.retention.applyNow()
         }
     }
 
@@ -37,7 +37,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var retentionDays: Int {
         didSet {
             UserDefaults.standard.set(retentionDays, forKey: "retentionDays")
-            history.environment.retention.applyNow()
+            environment.retention.applyNow()
         }
     }
 
@@ -64,8 +64,8 @@ public final class SettingsViewModel: ObservableObject {
     public var onHotkeyChanged: ((HotkeyManager.Hotkey) -> Void)?
     private var recorder: HotkeyRecorderController?
 
-    public init(history: HistoryViewModel) {
-        self.history = history
+    public init(environment: AppEnvironment) {
+        self.environment = environment
         launchAtLogin = SMAppService.mainApp.status == .enabled
         let defaults = UserDefaults.standard
         let storedCap = defaults.integer(forKey: "maxHistoryItems")
@@ -77,11 +77,11 @@ public final class SettingsViewModel: ObservableObject {
         let storedHeight = defaults.double(forKey: "panelHeightPercent")
         panelHeightPercent = (25...100).contains(storedHeight) ? storedHeight : 30
         hotkeyLabel = HotkeyManager.Hotkey.load().label
-        refreshPinboards()
+        environment.collections.$collections.assign(to: &$pinboards)
     }
 
     public func refreshPinboards() {
-        pinboards = history.collections
+        environment.collections.reload()
     }
 
     // MARK: - Pinboards
@@ -89,26 +89,19 @@ public final class SettingsViewModel: ObservableObject {
     public func createPinboard() {
         let name = newPinboardName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        history.environment.store.createCollection(name: name)
+        environment.collections.create(name: name)
         newPinboardName = ""
-        history.refresh()
-        refreshPinboards()
     }
 
     public func rename(id: UUID, name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        history.environment.store.renameCollection(id: id, name: trimmed)
-        history.refresh()
-        refreshPinboards()
+        environment.collections.rename(id: id, name: trimmed)
     }
 
     /// History items are kept; only the board and its pins are removed.
     public func deletePinboard(id: UUID) {
-        history.environment.store.deleteCollection(id: id)
-        if history.activeCollectionID == id { history.activeCollectionID = nil }
-        history.refresh()
-        refreshPinboards()
+        environment.collections.delete(id: id)
     }
 
     // MARK: - Hotkey

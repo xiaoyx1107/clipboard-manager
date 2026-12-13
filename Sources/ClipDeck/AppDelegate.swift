@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.environment = env
             let viewModel = HistoryViewModel(environment: env)
             self.viewModel = viewModel
-            settingsViewModel = SettingsViewModel(history: viewModel)
+            settingsViewModel = SettingsViewModel(environment: env)
             panelController = PanelController(viewModel: viewModel)
             editor = ItemEditorController(viewModel: viewModel)
             env.monitor.start()

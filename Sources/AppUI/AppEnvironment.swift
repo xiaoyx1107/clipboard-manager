@@ -13,6 +13,7 @@ public final class AppEnvironment {
     public let recording: RecordingState
     public let retention: RetentionScheduler
     public let preferences = PanelPreferences()
+    public let collections: CollectionsController
 
     /// Frontmost app captured when the panel opens or a text item is created; paste target.
     public var targetApp: NSRunningApplication?
@@ -25,5 +26,6 @@ public final class AppEnvironment {
         stack.restore { store.item(id: $0) }
         recording = RecordingState(monitor: monitor)
         retention = RetentionScheduler(store: store, monitor: monitor, stack: stack)
+        collections = CollectionsController(store: store)
     }
 }
