@@ -51,7 +51,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
         root.setHost(NSHostingView(rootView: HistoryView(viewModel: viewModel, panelController: self)))
         panel.contentView = root
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        appearanceSubscription = viewModel.$panelAppearance.sink { [weak root] appearance in
+        appearanceSubscription = viewModel.environment.preferences.$panelAppearance.sink { [weak root] appearance in
             root?.setBackground(appearance)
         }
     }

@@ -5,12 +5,12 @@ import SwiftUI
 /// Settings: general, history/privacy, pinboards, permissions.
 public struct SettingsView: View {
     @ObservedObject var settings: SettingsViewModel
-    @ObservedObject private var history: HistoryViewModel
+    @ObservedObject private var preferences: PanelPreferences
     @ObservedObject private var recording: RecordingState
 
     public init(settings: SettingsViewModel) {
         self.settings = settings
-        history = settings.history
+        preferences = settings.history.environment.preferences
         recording = settings.history.environment.recording
     }
 
@@ -38,28 +38,28 @@ public struct SettingsView: View {
                             .frame(width: 110, alignment: .leading)
                     }
                 }
-                Stepper("卡片正文字号 \(history.cardPreviewFontSize) pt",
-                        value: $history.cardPreviewFontSize, in: HistoryViewModel.cardPreviewFontSizes)
+                Stepper("卡片正文字号 \(preferences.cardPreviewFontSize) pt",
+                        value: $preferences.cardPreviewFontSize, in: PanelPreferences.cardPreviewFontSizes)
                 LabeledContent("背景底色") {
                     HStack {
                         ColorPicker("背景底色", selection: Binding(
-                            get: { Color(nsColor: history.panelAppearance.color ?? PanelAppearance.systemTint) },
-                            set: { history.panelAppearance.color = NSColor($0) }
+                            get: { Color(nsColor: preferences.panelAppearance.color ?? PanelAppearance.systemTint) },
+                            set: { preferences.panelAppearance.color = NSColor($0) }
                         ), supportsOpacity: false)
                         .labelsHidden()
-                        Button("跟随系统") { history.panelAppearance.color = nil }
-                            .disabled(history.panelAppearance.color == nil)
-                        Button("恢复默认") { history.panelAppearance.reset() }
+                        Button("跟随系统") { preferences.panelAppearance.color = nil }
+                            .disabled(preferences.panelAppearance.color == nil)
+                        Button("恢复默认") { preferences.panelAppearance.reset() }
                             .help("恢复系统底色和默认透明度")
                     }
                 }
                 LabeledContent("背景透明度") {
                     HStack {
-                        Slider(value: $history.panelAppearance.transparency,
+                        Slider(value: $preferences.panelAppearance.transparency,
                                in: PanelAppearance.transparencyRange, step: 0.05)
                             .accessibilityLabel("背景透明度")
                             .frame(width: 200)
-                        Text(history.panelAppearance.transparency.formatted(.percent))
+                        Text(preferences.panelAppearance.transparency.formatted(.percent))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                             .frame(width: 44, alignment: .trailing)

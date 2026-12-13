@@ -12,6 +12,7 @@ public final class AppEnvironment {
     public let stack: StackEngine
     public let recording: RecordingState
     public let retention: RetentionScheduler
+    public let preferences = PanelPreferences()
 
     /// Frontmost app captured when the panel opens or a text item is created; paste target.
     public var targetApp: NSRunningApplication?

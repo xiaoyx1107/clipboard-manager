@@ -10,6 +10,7 @@ public struct HistoryView: View {
     @ObservedObject var viewModel: HistoryViewModel
     @ObservedObject private var stack: StackEngine
     @ObservedObject private var recording: RecordingState
+    @ObservedObject private var preferences: PanelPreferences
     let panelController: PanelController
 
     /// Distance from the panel edge to the first card.
@@ -23,6 +24,7 @@ public struct HistoryView: View {
         self.viewModel = viewModel
         self.stack = viewModel.environment.stack
         self.recording = viewModel.environment.recording
+        self.preferences = viewModel.environment.preferences
         self.panelController = panelController
     }
 
@@ -337,7 +339,7 @@ public struct HistoryView: View {
             fileIcon: viewModel.media.fileIconSlot(for: item.id),
             sourceIcon: viewModel.media.sourceIconSlot(forBundleID: item.sourceBundleID),
             side: side,
-            previewFontSize: CGFloat(viewModel.cardPreviewFontSize)
+            previewFontSize: CGFloat(preferences.cardPreviewFontSize)
         )
         .onTapGesture(count: 2) {
             panelController.selectCard(item.id)

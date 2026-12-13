@@ -42,7 +42,7 @@ public enum PanelPreviewRenderer {
                 // Offscreen rendering cannot capture the desktop blur. Use the
                 // live tint over a diffuse backdrop in both appearances.
                 let dark = entry.1 == .darkAqua
-                let background = entry.3.panelAppearance
+                let background = entry.3.environment.preferences.panelAppearance
                 let backdrop = dark
                     ? [Color(red: 0.28, green: 0.19, blue: 0.18), Color(white: 0.15), Color(red: 0.17, green: 0.21, blue: 0.30)]
                     : [Color(red: 0.96, green: 0.87, blue: 0.76), Color(white: 0.90), Color(red: 0.74, green: 0.83, blue: 0.94)]

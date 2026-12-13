@@ -34,14 +34,6 @@ public final class HistoryViewModel: ObservableObject {
 
     /// The search box is a bare icon until used; true shows the field.
     @Published public var searchExpanded = false
-    static let cardPreviewFontSizes = 11...18
-    private static let cardPreviewFontSizeKey = "cardPreviewFontSize"
-    @Published var cardPreviewFontSize: Int {
-        didSet { UserDefaults.standard.set(cardPreviewFontSize, forKey: Self.cardPreviewFontSizeKey) }
-    }
-    @Published var panelAppearance = PanelAppearance() {
-        didSet { panelAppearance.save() }
-    }
 
     /// Opens the editor for an item (nil = new text item); wired by the app delegate.
     public var editHandler: ((ClipItemDTO?) -> Void)?
@@ -57,9 +49,6 @@ public final class HistoryViewModel: ObservableObject {
 
     public init(environment: AppEnvironment) {
         self.environment = environment
-        let defaults = UserDefaults.standard
-        let fontSize = defaults.integer(forKey: Self.cardPreviewFontSizeKey)
-        cardPreviewFontSize = Self.cardPreviewFontSizes.contains(fontSize) ? fontSize : 13
         environment.retention.onItemsRemoved = { [weak self] _ in self?.refresh() }
         refresh()
     }
