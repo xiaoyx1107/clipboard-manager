@@ -51,7 +51,7 @@ public struct HistoryView: View {
     private var toolbar: some View {
         // Controls centred; status on the left, the "more" menu on the right.
         ZStack {
-            HStack(spacing: 20) {
+            HStack(spacing: 12) {
                 searchControl
                 tabs
                 // Only the paused state is worth showing; recording is the norm.
@@ -73,12 +73,12 @@ public struct HistoryView: View {
 
                 Button { viewModel.promptNewCollection() } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 21, weight: .medium))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(.primary)
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .help("新建收藏夹")
             }
 
@@ -121,12 +121,12 @@ public struct HistoryView: View {
             if !viewModel.searchExpanded {
                 Button { panelController.focusSearchField() } label: {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 18, weight: .medium))
+                        .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(.primary)
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .help("搜索 (⌘F)")
             }
         }
@@ -170,24 +170,24 @@ public struct HistoryView: View {
             viewModel.activeCollectionID = id
             viewModel.refresh()
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 17, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                 }
                 if let tint {
-                    Circle().fill(tint).frame(width: 13, height: 13)
+                    Circle().fill(tint).frame(width: 10, height: 10)
                 }
                 Text(title)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14, weight: active ? .semibold : .medium))
                     .lineLimit(1)
                     .fixedSize()
             }
             .foregroundStyle(Color.primary)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .frame(height: 32)
             .background(
-                Capsule().fill(active ? Color.primary.opacity(0.07) : Color.clear)
+                Capsule().fill(active ? Color.primary.opacity(0.12) : Color.clear)
             )
             .contentShape(Capsule())
         }
@@ -269,13 +269,15 @@ public struct HistoryView: View {
 
     /// Scrolls requested, kept for the navigation benchmark.
     @MainActor static var scrollCount = 0
+    // Reserve room inside the scroll view for the focus ring at both ends.
+    fileprivate static let ringInset: CGFloat = 6
 
     private var cardStrip: some View {
         GeometryReader { geometry in
             let side = Self.side(forStripHeight: geometry.size.height)
             let visibleCards = max(1, Int((geometry.size.width + Self.spacing) / (side + Self.spacing)))
             let metrics = viewModel.scrollMetrics
-            ScrollView(.horizontal) {
+            ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: Self.spacing) {
                     ForEach(viewModel.items) { item in
                         card(item, side: side)
@@ -285,6 +287,7 @@ public struct HistoryView: View {
                     SelectionRings(selection: viewModel.selection, items: viewModel.items, side: side)
                         .allowsHitTesting(false)
                 }
+                .padding(Self.ringInset)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .background {
                     ScrollLocator(metrics: metrics)
@@ -305,6 +308,7 @@ public struct HistoryView: View {
                     )
                 }
             }
+            .padding([.horizontal, .top], -Self.ringInset)
         }
         .padding(.horizontal, Self.inset)
     }
@@ -387,7 +391,8 @@ private struct ScrollFollower: View {
                 let priorIndex = items.firstIndex { $0.id == previous } ?? index
                 viewModel.prefetchThumbnails(near: index, direction: index < priorIndex ? -1 : 1)
                 if previous != id {
-                    viewModel.scrollMetrics.reveal(leading: CGFloat(index) * (side + HistoryView.spacing), width: side)
+                    viewModel.scrollMetrics.reveal(leading: CGFloat(index) * (side + HistoryView.spacing),
+                                                   width: side + 2 * HistoryView.ringInset)
                 }
             }
     }
@@ -401,16 +406,17 @@ private struct SelectionRings: View {
     let side: CGFloat
 
     var body: some View {
-        let ids = selection.multiSelection.isEmpty
-            ? [selection.selectedID].compactMap { $0 } : Array(selection.multiSelection)
+        let ids = selection.multiSelection.union([selection.selectedID].compactMap { $0 })
         let stride = side + HistoryView.spacing
         ZStack(alignment: .leading) {
-            ForEach(ids, id: \.self) { id in
-                let index = items.firstIndex { $0.id == id } ?? 0
-                RoundedRectangle(cornerRadius: ItemCardView.cornerRadius, style: .continuous)
-                    .strokeBorder(Color.accentColor, lineWidth: 4)
-                    .frame(width: side, height: side)
-                    .offset(x: CGFloat(index) * stride)
+            ForEach(Array(ids), id: \.self) { id in
+                if let index = items.firstIndex(where: { $0.id == id }) {
+                    RoundedRectangle(cornerRadius: ItemCardView.cornerRadius, style: .continuous)
+                        .inset(by: -4)
+                        .stroke(Color.accentColor, lineWidth: selection.isSingle(id) ? 3 : 1.5)
+                        .frame(width: side, height: side)
+                        .offset(x: CGFloat(index) * stride)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

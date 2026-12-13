@@ -200,13 +200,19 @@ public final class HistoryViewModel: ObservableObject {
             let slot = sourceIconSlot(forBundleID: bundleID)
             slot.isLoading = true
             Task { [weak self] in
-                let icon = await Task.detached { () -> NSImage? in
+                let source = await Task.detached { () -> (NSImage, CGFloat?)? in
                     guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-                    return NSWorkspace.shared.icon(forFile: url.path)
+                    let icon = NSWorkspace.shared.icon(forFile: url.path)
+                    return (icon, icon.dominantHue)
                 }.value
                 guard let self else { return }
                 let slot = self.sourceIconSlot(forBundleID: bundleID)
-                if let icon { slot.image = icon } else { slot.failed = true }
+                if let (icon, hue) = source {
+                    slot.sourceHue = hue
+                    slot.image = icon
+                } else {
+                    slot.failed = true
+                }
             }
         }
     }
@@ -518,8 +524,35 @@ public final class SelectionModel: ObservableObject {
 @MainActor
 public final class MediaSlot: ObservableObject {
     @Published public var image: NSImage?
+    var sourceHue: CGFloat?
     var isLoading = false
     var failed = false
+}
+
+private extension NSImage {
+    /// Sample once per source app, skipping transparent edges and neutral pixels.
+    var dominantHue: CGFloat? {
+        let side = 12
+        var rect = CGRect(x: 0, y: 0, width: side, height: side)
+        guard let image = cgImage(forProposedRect: &rect, context: nil, hints: nil),
+              let sample = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: sample) else { return nil }
+        context.cgContext.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var weights = [CGFloat](repeating: 0, count: 24)
+        for y in 0..<side {
+            for x in 0..<side {
+                guard let color = sample.colorAt(x: x, y: y), color.alphaComponent > 0.7,
+                      color.saturationComponent > 0.25 else { continue }
+                let index = Int((color.hueComponent * 24).rounded()) % 24
+                weights[index] += color.saturationComponent * color.brightnessComponent
+            }
+        }
+        guard let peak = weights.indices.max(by: { weights[$0] < weights[$1] }),
+              weights[peak] > 2 else { return nil }
+        return CGFloat(peak) / 24
+    }
 }
 
 /// Scrolls by the known offset of each card.

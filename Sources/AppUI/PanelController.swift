@@ -74,16 +74,18 @@ public final class PanelController: NSObject, NSWindowDelegate {
         let token = animationToken
         let frame = panel.frame
 
-        // Slide up from below the screen edge.
-        panel.setFrame(
-            NSRect(x: frame.minX, y: frame.minY - frame.height, width: frame.width, height: frame.height),
-            display: false
-        )
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animate {
+            panel.setFrame(frame.offsetBy(dx: 0, dy: -frame.height), display: false)
+        }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         installEventMonitorIfNeeded()
+        // The first arrow press should move the selection, not the search caret.
+        leaveSearch()
+        guard animate else { return }
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.32
+            context.duration = 0.20
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             context.allowsImplicitAnimation = true
             panel.animator().setFrame(frame, display: true)
@@ -94,10 +96,6 @@ public final class PanelController: NSObject, NSWindowDelegate {
                 self.panel.setFrame(frame, display: false)
             }
         })
-        // The search box must not hold the keyboard when the panel opens, or
-        // the arrow keys move its caret instead of the selection. Typing a
-        // character still jumps into it (see handleKey).
-        panel.makeFirstResponder(nil)
     }
 
     public func hide() {
@@ -108,9 +106,13 @@ public final class PanelController: NSObject, NSWindowDelegate {
             NSEvent.removeMonitor(eventMonitor)
             self.eventMonitor = nil
         }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.orderOut(nil)
+            return
+        }
         let frame = panel.frame
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.2
+            context.duration = 0.14
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             context.allowsImplicitAnimation = true
             panel.animator().setFrame(
@@ -140,8 +142,15 @@ public final class PanelController: NSObject, NSWindowDelegate {
         return true
     }
 
+    private func leaveSearch() {
+        panel.makeFirstResponder(nil)
+        if viewModel.searchExpanded && viewModel.query.isEmpty {
+            viewModel.searchExpanded = false
+        }
+    }
+
     func selectCard(_ id: UUID) {
-        if searchEditing { panel.makeFirstResponder(nil) }
+        if searchEditing { leaveSearch() }
         viewModel.selectedID = id
     }
 
@@ -184,7 +193,8 @@ public final class PanelController: NSObject, NSWindowDelegate {
         let plainModifiers = flags.subtracting([.shift, .capsLock])
 
         switch event.keyCode {
-        case 53: // esc: clear the query first, close on the second press
+        case 53: // Esc returns to the strip before closing the panel.
+            if (searchField?.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
             if !vm.query.isEmpty {
                 vm.query = ""
                 // The field is being edited, so SwiftUI will not push the empty
@@ -194,7 +204,10 @@ public final class PanelController: NSObject, NSWindowDelegate {
                 } else {
                     searchField?.stringValue = ""
                 }
+                leaveSearch()
                 vm.refresh()
+            } else if vm.searchExpanded {
+                leaveSearch()
             } else {
                 hide()
             }
@@ -204,7 +217,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
             return true
         case 126 where plainModifiers == .command: vm.selectFirst(); return true
         case 125 where plainModifiers == .command: vm.selectLast(); return true
-        case 125 where searchEditing: panel.makeFirstResponder(nil); return true
+        case 125 where searchEditing: leaveSearch(); return true
         case 125, 126: return true // The history has one row.
         case 115: vm.selectFirst(); return true                         // Home, fn+←
         case 119: vm.selectLast(); return true                          // End, fn+→
@@ -219,7 +232,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
         if searchEditing {
             switch (event.keyCode, plainModifiers) {
             case (48, _): // Tab: leave the search field
-                panel.makeFirstResponder(nil)
+                leaveSearch()
                 return true
             case (0, .command): // ⌘A: select all items, not the query text
                 vm.selectAllOrNone()
@@ -323,7 +336,7 @@ private final class PanelRootView: NSView {
 private final class PanelSurfaceView: NSView {
     private let effect = NSVisualEffectView()
     private let tint = NSView()
-    private var tintColor: NSColor?
+    private var tintColor: NSColor = .clear
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -332,13 +345,17 @@ private final class PanelSurfaceView: NSView {
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
 
-        effect.material = .popover
+        effect.material = .menu
         effect.blendingMode = .behindWindow
         // Non-activating panels may not count as "active"; keep the strong look.
         effect.state = .active
         addSubview(effect)
 
         tint.wantsLayer = true
+        tint.layer?.cornerRadius = PanelController.cornerRadius
+        tint.layer?.cornerCurve = .continuous
+        tint.layer?.borderWidth = 0.5
+        tint.layer?.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
         addSubview(tint)
         updateTint()
     }
@@ -346,8 +363,8 @@ private final class PanelSurfaceView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     func setBackground(_ appearance: PanelAppearance) {
-        tintColor = appearance.color
-        alphaValue = 1 - appearance.transparency
+        // Keep the blur fully active even when the user dials down the tint.
+        tintColor = appearance.tint
         updateTint()
     }
 
@@ -363,14 +380,11 @@ private final class PanelSurfaceView: NSView {
     }
 
     private func updateTint() {
-        let colour = tintColor ?? PanelAppearance.systemTint
-        var resolved: CGColor?
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            resolved = colour.usingColorSpace(.deviceRGB)?.withAlphaComponent(0.9).cgColor
-        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        tint.layer?.backgroundColor = resolved
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            tint.layer?.backgroundColor = tintColor.cgColor
+        }
         CATransaction.commit()
     }
 }

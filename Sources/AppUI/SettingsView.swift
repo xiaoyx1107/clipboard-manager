@@ -47,6 +47,8 @@ public struct SettingsView: View {
                         .labelsHidden()
                         Button("跟随系统") { history.panelAppearance.color = nil }
                             .disabled(history.panelAppearance.color == nil)
+                        Button("恢复默认") { history.panelAppearance.reset() }
+                            .help("恢复系统底色和默认透明度")
                     }
                 }
                 LabeledContent("背景透明度") {

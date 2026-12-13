@@ -16,13 +16,13 @@ struct ItemCardView: View {
     let side: CGFloat
     let previewFontSize: CGFloat
 
-    static let cornerRadius: CGFloat = 12
+    static let cornerRadius: CGFloat = 14
     static let headerHeight: CGFloat = 48
     static let padding: CGFloat = 12
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            CardBackdrop(headerHeight: Self.headerHeight)
+            CardBackdrop()
 
             VStack(alignment: .leading, spacing: 0) {
                 header
@@ -45,30 +45,41 @@ struct ItemCardView: View {
         }
         .frame(width: side, height: side)
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 3, y: 2)
         .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
     }
 
     // MARK: - Header / footer
+
+    /// Keep white labels legible even when the source icon is bright yellow or green.
+    private static let sourceColors = [
+        "#B04449", "#AB5524", "#906711", "#627921", "#388043", "#16805B",
+        "#117A81", "#306EAC", "#515EB4", "#7954A4", "#994D8F", "#AD436B"
+    ].compactMap(Color.init(hex:))
+
+    private var headerColor: Color {
+        guard let hue = sourceIcon.sourceHue else { return Color(red: 0.33, green: 0.38, blue: 0.45) }
+        let count = Self.sourceColors.count
+        return Self.sourceColors[Int((hue * CGFloat(count)).rounded()) % count]
+    }
 
     private var header: some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(item.type.displayName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
                     if isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.orange)
                             .help("已收藏")
                     }
                     MultiSelectMark(selection: selection, id: item.id)
                 }
                 Text(Self.relativeDate(item.lastUsedAt))
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.primary.opacity(0.8))
+                    .foregroundStyle(.white.opacity(0.96))
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
@@ -82,6 +93,8 @@ struct ItemCardView: View {
         }
         .frame(height: Self.headerHeight)
         .padding(.leading, Self.padding)
+        .foregroundStyle(.white)
+        .background(headerColor)
     }
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
@@ -97,6 +110,7 @@ struct ItemCardView: View {
 
     @MainActor
     private static func relativeDate(_ date: Date) -> String {
+        if Date().timeIntervalSince(date) < 1 { return "刚刚" }
         let minute = Int(Date().timeIntervalSince1970 / 60)
         let key = "\(date.timeIntervalSinceReferenceDate)-\(minute)"
         if let label = dateLabels[key] { return label }
@@ -206,7 +220,7 @@ struct ItemCardView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("~" + folder.deletingLastPathComponent)
+                    Text((folder.deletingLastPathComponent as NSString).abbreviatingWithTildeInPath)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -276,51 +290,28 @@ struct MultiSelectMark: View {
         if selection.isMulti(id) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 13))
-                .foregroundStyle(Color.accentColor)
         }
     }
 }
 
-/// Card surface drawn by an NSView so hover feedback stays local to the card:
-/// dark body and light header strip.
-struct CardBackdrop: NSViewRepresentable {
-    var headerHeight: CGFloat
-
+/// Keep hover feedback local so moving the pointer never refreshes the strip.
+private struct CardBackdrop: NSViewRepresentable {
     func makeNSView(context: Context) -> CardBackdropView { CardBackdropView() }
-
-    func updateNSView(_ view: CardBackdropView, context: Context) {
-        view.headerHeight = headerHeight
-    }
+    func updateNSView(_ view: CardBackdropView, context: Context) {}
 
     final class CardBackdropView: NSView {
-        var isHovering = false { didSet { update() } }
-        var headerHeight: CGFloat = 48 { didSet { needsLayout = true } }
-        private let header = CALayer()
+        private var isHovering = false { didSet { update() } }
         private var tracking: NSTrackingArea?
 
         init() {
             super.init(frame: .zero)
             wantsLayer = true
-            layer?.cornerRadius = ItemCardView.cornerRadius
-            layer?.cornerCurve = .continuous
-            layer?.masksToBounds = true
-            layer?.addSublayer(header)
             update()
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-        /// Let clicks fall through to SwiftUI gestures on the hosting view.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func layout() {
-            super.layout()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            // Layer coordinates start at the bottom-left.
-            header.frame = NSRect(x: 0, y: bounds.height - headerHeight, width: bounds.width, height: headerHeight)
-            CATransaction.commit()
-        }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -344,20 +335,14 @@ struct CardBackdrop: NSViewRepresentable {
         private func update() {
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             let body: NSColor = dark
-                ? NSColor(white: isHovering ? 0.13 : 0.08, alpha: 1)
-                : NSColor(white: isHovering ? 0.97 : 1, alpha: 1)
-            let headerColour = dark ? NSColor(white: 0.6, alpha: 1) : NSColor(white: 0.9, alpha: 1)
-
-            var bodyCG: CGColor?, headerCG: CGColor?
-            let appearance = effectiveAppearance
-            appearance.performAsCurrentDrawingAppearance {
-                bodyCG = body.usingColorSpace(.deviceRGB)?.cgColor
-                headerCG = headerColour.usingColorSpace(.deviceRGB)?.cgColor
-            }
+                ? NSColor(srgbRed: 0.15, green: 0.155, blue: 0.17, alpha: 1)
+                : .white
+            let highlight: NSColor = dark ? .white : .black
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            if let bodyCG { layer?.backgroundColor = bodyCG }
-            if let headerCG { header.backgroundColor = headerCG }
+            layer?.backgroundColor = isHovering
+                ? body.blended(withFraction: dark ? 0.07 : 0.04, of: highlight)?.cgColor
+                : body.cgColor
             CATransaction.commit()
         }
     }

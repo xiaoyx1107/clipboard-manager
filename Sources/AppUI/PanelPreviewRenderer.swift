@@ -37,21 +37,20 @@ public enum PanelPreviewRenderer {
                 ("small-dark", .darkAqua, narrow, sample),
                 ("empty-dark", .darkAqua, strip, empty),
             ]
-            // The field is created lazily; give the previews the expanded search.
-            sample.searchExpanded = true
-
             for (index, entry) in outputs.enumerated() {
-                // Stand in for the live blurred surface (vibrancy cannot be
-                // captured offscreen): the same tint over a neutral backdrop,
-                // rounded and inset like the real panel.
+                entry.3.searchExpanded = entry.0 == "small-dark"
+                // Offscreen rendering cannot capture the desktop blur. Use the
+                // live tint over a diffuse backdrop in both appearances.
                 let dark = entry.1 == .darkAqua
                 let background = entry.3.panelAppearance
+                let backdrop = dark
+                    ? [Color(red: 0.28, green: 0.19, blue: 0.18), Color(white: 0.15), Color(red: 0.17, green: 0.21, blue: 0.30)]
+                    : [Color(red: 0.96, green: 0.87, blue: 0.76), Color(white: 0.90), Color(red: 0.74, green: 0.83, blue: 0.94)]
+                let shape = RoundedRectangle(cornerRadius: PanelController.cornerRadius, style: .continuous)
                 let view = HistoryView(viewModel: entry.3, panelController: controller)
-                    .background(
-                        RoundedRectangle(cornerRadius: PanelController.cornerRadius, style: .continuous)
-                            .fill(Color(nsColor: background.color ?? PanelAppearance.systemTint)
-                                .opacity(1 - background.transparency))
-                    )
+                    .background(shape.fill(Color(nsColor: background.tint)))
+                    .background(shape.fill(LinearGradient(colors: backdrop, startPoint: .leading, endPoint: .trailing)))
+                    .overlay(shape.strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
                     .padding(.top, PanelController.margin)
                     .padding(.horizontal, PanelController.margin)
                     .background(Color(white: dark ? 0.2 : 0.7))
@@ -85,7 +84,7 @@ public enum PanelPreviewRenderer {
         RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         host.layoutSubtreeIfNeeded()
 
-        let scale: CGFloat = 2
+        let scale = window.backingScaleFactor
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
