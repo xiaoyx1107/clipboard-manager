@@ -15,6 +15,7 @@ struct ItemCardView: View {
     /// Side length; cards are square.
     let side: CGFloat
     let previewFontSize: CGFloat
+    var shortcutIndex: Int? = nil
 
     static let cornerRadius: CGFloat = 14
     static let headerHeight: CGFloat = 48
@@ -32,12 +33,23 @@ struct ItemCardView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .clipped()
                     Spacer(minLength: 0)
-                    Text(footerDetail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.bottom, 6)
+                    ZStack {
+                        Text(footerDetail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                        if let shortcutIndex, (1...9).contains(shortcutIndex) {
+                            HStack {
+                                Spacer(minLength: 0)
+                                Text("⌘\(shortcutIndex)")
+                                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                                    .foregroundStyle(.tertiary)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    .padding(.bottom, 6)
                 }
                 .padding(.horizontal, Self.padding)
                 .padding(.top, 10)
@@ -124,14 +136,23 @@ struct ItemCardView: View {
     private var footerDetail: String {
         switch item.type {
         case .text, .richText:
-            return "\((item.plainText ?? item.previewText).count) 个字符"
+            if let count = item.characterCount {
+                return "\(count) 个字符"
+            }
+            if let plainText = item.plainText {
+                return "\(plainText.count) 个字符"
+            }
+            if let bytes = item.payloadByteSize {
+                return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            }
+            return "\(item.previewText.count) 个字符"
         case .link:
             return "链接"
         case .image:
             return item.previewText
         case .color:
             let hex = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return "RGB " + rgbText(of: hex)
+            return "RGB " + Self.rgbText(of: hex)
         case .fileURL:
             let paths = (item.plainText ?? "").split(separator: "\n")
             return paths.count > 1 ? "\(paths.count) 个项目" : "文件"
@@ -244,39 +265,61 @@ struct ItemCardView: View {
         }
     }
 
-    private func rgbText(of hex: String) -> String {
-        guard let value = UInt64(hex.dropFirst(), radix: 16) else { return "—" }
-        let r = Int((value >> 16) & 0xFF), g = Int((value >> 8) & 0xFF), b = Int(value & 0xFF)
+    static func rgbText(of hex: String) -> String {
+        HexRGBA(hex: hex)?.rgbLabel ?? "—"
+    }
+}
+
+package struct HexRGBA: Equatable {
+    package let r: Int
+    package let g: Int
+    package let b: Int
+    package let a: Int
+
+    package var rgbLabel: String {
+        if a < 255 {
+            let alphaPercent = Int((Double(a) / 255.0 * 100.0).rounded())
+            return "\(r), \(g), \(b) · \(alphaPercent)%"
+        }
         return "\(r), \(g), \(b)"
+    }
+
+    package init?(hex: String) {
+        var value = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.hasPrefix("#") else { return nil }
+        value.removeFirst()
+        guard [3, 6, 8].contains(value.count),
+              let number = UInt64(value, radix: 16) else { return nil }
+        switch value.count {
+        case 3:
+            r = Int((number >> 8) & 0xF) * 17
+            g = Int((number >> 4) & 0xF) * 17
+            b = Int(number & 0xF) * 17
+            a = 255
+        case 6:
+            r = Int((number >> 16) & 0xFF)
+            g = Int((number >> 8) & 0xFF)
+            b = Int(number & 0xFF)
+            a = 255
+        default:
+            r = Int((number >> 24) & 0xFF)
+            g = Int((number >> 16) & 0xFF)
+            b = Int((number >> 8) & 0xFF)
+            a = Int(number & 0xFF)
+        }
     }
 }
 
 private extension Color {
     init?(hex: String) {
-        var value = hex
-        guard value.hasPrefix("#") else { return nil }
-        value.removeFirst()
-        guard [3, 6, 8].contains(value.count),
-              let number = UInt64(value, radix: 16) else { return nil }
-        let r, g, b, a: Double
-        switch value.count {
-        case 3:
-            r = Double((number >> 8) & 0xF) / 15
-            g = Double((number >> 4) & 0xF) / 15
-            b = Double(number & 0xF) / 15
-            a = 1
-        case 6:
-            r = Double((number >> 16) & 0xFF) / 255
-            g = Double((number >> 8) & 0xFF) / 255
-            b = Double(number & 0xFF) / 255
-            a = 1
-        default:
-            r = Double((number >> 24) & 0xFF) / 255
-            g = Double((number >> 16) & 0xFF) / 255
-            b = Double((number >> 8) & 0xFF) / 255
-            a = Double(number & 0xFF) / 255
-        }
-        self.init(.sRGB, red: r, green: g, blue: b, opacity: a)
+        guard let rgba = HexRGBA(hex: hex) else { return nil }
+        self.init(
+            .sRGB,
+            red: Double(rgba.r) / 255,
+            green: Double(rgba.g) / 255,
+            blue: Double(rgba.b) / 255,
+            opacity: Double(rgba.a) / 255
+        )
     }
 }
 

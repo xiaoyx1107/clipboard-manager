@@ -230,8 +230,8 @@ public struct HistoryView: View {
             Button("设置…") { viewModel.openSettingsHandler?() }
             Divider()
             // Reference only.
-            Text("↵ 粘贴    ⌥↵ 纯文本    ⇧↵ 加入队列")
-            Text("空格 编辑    ⇧空格 多选    ⌘B 收藏    ⌫ 删除")
+            Text("↵ 粘贴    ⌥↵ 纯文本    ⇧↵ 加入队列    ⌘1–9 直选")
+            Text("空格 编辑/预览    ⇧空格 多选    ⌘B 收藏    ⌫ 删除")
             Text("←→ 选择    Home/End 首尾    Fn+↑↓ 翻页    ⌘F 搜索    esc 关闭")
         } label: {
             Image(systemName: "ellipsis")
@@ -255,13 +255,16 @@ public struct HistoryView: View {
             Text("粘贴队列 · \(stack.items.count) 项")
                 .font(.system(size: 13, weight: .medium))
             if let next = stack.next {
-                Text("下一项：\(next.previewText)")
+                Text("下一项（⌘V）：\(next.previewText)")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: 420, alignment: .leading)
             }
             Spacer()
+            Button("粘贴下一项 (⌃⇧V)") {
+                viewModel.pasteNextInStack { panelController.hide() }
+            }
             Button("反序") { viewModel.reverseStack() }
             Button("清空 (⌘U)") { viewModel.clearStack() }
         }
@@ -331,7 +334,8 @@ public struct HistoryView: View {
     }
 
     private func card(_ item: ClipItemDTO, side: CGFloat) -> some View {
-        ItemCardView(
+        let shortcut = viewModel.items.prefix(9).firstIndex(where: { $0.id == item.id }).map { $0 + 1 }
+        return ItemCardView(
             item: item,
             selection: viewModel.selection,
             isPinned: viewModel.pinnedIDs.contains(item.id),
@@ -339,7 +343,8 @@ public struct HistoryView: View {
             fileIcon: viewModel.media.fileIconSlot(for: item.id),
             sourceIcon: viewModel.media.sourceIconSlot(forBundleID: item.sourceBundleID),
             side: side,
-            previewFontSize: CGFloat(preferences.cardPreviewFontSize)
+            previewFontSize: CGFloat(preferences.cardPreviewFontSize),
+            shortcutIndex: shortcut
         )
         .onTapGesture(count: 2) {
             panelController.selectCard(item.id)
@@ -347,11 +352,91 @@ public struct HistoryView: View {
             viewModel.pasteSelected(plainText: false) { panelController.hide() }
         }
         .simultaneousGesture(TapGesture().onEnded { panelController.selectCard(item.id) })
+        .contextMenu { cardContextMenu(for: item) }
         .task(id: item.id) {
             viewModel.media.requestThumbnail(for: item)
             await viewModel.media.loadFileIcon(for: item)
         }
         .onDisappear { viewModel.media.cancelThumbnailRequest(for: item.id) }
+    }
+
+    @ViewBuilder
+    private func cardContextMenu(for item: ClipItemDTO) -> some View {
+        Button("粘贴") {
+            panelController.selectCard(item.id)
+            viewModel.multiSelection = []
+            viewModel.pasteSelected(plainText: false) { panelController.hide() }
+        }
+        if item.type != .image {
+            Button("纯文本粘贴") {
+                panelController.selectCard(item.id)
+                viewModel.multiSelection = []
+                viewModel.pasteSelected(plainText: true) { panelController.hide() }
+            }
+        }
+        Button("复制到剪贴板") {
+            panelController.selectCard(item.id)
+            viewModel.multiSelection = []
+            viewModel.copySelected(plainText: false)
+        }
+        Button("加入粘贴队列") {
+            panelController.selectCard(item.id)
+            viewModel.multiSelection = []
+            viewModel.addSelectedToStack()
+        }
+        Divider()
+        Button(item.type == .image || item.type == .fileURL ? "预览…" : "编辑…") {
+            panelController.selectCard(item.id)
+            viewModel.editSelected()
+        }
+        if item.type == .link {
+            Button("在浏览器中打开") { viewModel.openLink(item) }
+        }
+        if item.type == .fileURL {
+            Button("在访达中显示") { viewModel.revealInFinder(item) }
+        }
+        Divider()
+        if viewModel.collections.isEmpty {
+            Button("收藏") {
+                panelController.selectCard(item.id)
+                viewModel.multiSelection = []
+                viewModel.togglePinSelected()
+            }
+            Button("新建收藏夹并收藏…") {
+                viewModel.promptNewCollectionAndPin(item)
+            }
+        } else {
+            Menu("收藏到") {
+                ForEach(viewModel.collections) { collection in
+                    Button {
+                        viewModel.togglePin(item, in: collection)
+                    } label: {
+                        if viewModel.isPinned(item, in: collection) {
+                            Label(collection.name, systemImage: "checkmark")
+                        } else {
+                            Text(collection.name)
+                        }
+                    }
+                }
+                Divider()
+                Button("新建收藏夹并收藏…") {
+                    viewModel.promptNewCollectionAndPin(item)
+                }
+            }
+            if viewModel.pinnedIDs.contains(item.id) {
+                Button("取消收藏") {
+                    panelController.selectCard(item.id)
+                    viewModel.multiSelection = []
+                    viewModel.togglePinSelected()
+                }
+            }
+        }
+        Divider()
+        Button("删除", role: .destructive) {
+            panelController.selectCard(item.id)
+            viewModel.multiSelection = []
+            viewModel.deleteSelected()
+        }
     }
 }
 

@@ -16,6 +16,33 @@ extension ClipStore {
                    index: searchIndex, context: context)
     }
 
+    /// Filters and sorts a collection's items consistently with the full history view,
+    /// using the FTS5 index so CJK substrings, source app names, and external payloads match.
+    public func queryCollection(_ collectionID: UUID, query: String = "",
+                                type: ClipContentType? = nil, sourceBundleID: String? = nil,
+                                sort: ClipSort = .recentlyUsed) -> [ClipItemDTO] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchingIDs: Set<UUID>? = trimmed.isEmpty ? nil : Set(searchIndex.search(trimmed, limit: nil))
+        let filtered = items(in: collectionID).filter { item in
+            if let type, item.type != type { return false }
+            if let sourceBundleID, item.sourceBundleID != sourceBundleID { return false }
+            if let matchingIDs, !matchingIDs.contains(item.id) { return false }
+            return true
+        }
+        return filtered.sorted { lhs, rhs in
+            switch sort {
+            case .recentlyUsed:
+                if lhs.lastUsedAt != rhs.lastUsedAt { return lhs.lastUsedAt > rhs.lastUsedAt }
+            case .recentlyCreated:
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            case .mostUsed:
+                if lhs.useCount != rhs.useCount { return lhs.useCount > rhs.useCount }
+                if lhs.lastUsedAt != rhs.lastUsedAt { return lhs.lastUsedAt > rhs.lastUsedAt }
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+    }
+
     public func searchHistory(_ query: String, type: ClipContentType? = nil, sourceBundleID: String? = nil,
                               sort: ClipSort = .recentlyUsed, limit: Int = 500) async -> [ClipItemDTO] {
         let worker = stack.container.newBackgroundContext()

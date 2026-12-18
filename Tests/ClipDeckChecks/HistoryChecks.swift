@@ -1,7 +1,10 @@
 import AppCore
 import AppKit
 import AppStorage
+import AppUI
+import Carbon
 import Foundation
+import SQLite3
 
 /// Runs with Command Line Tools, without an installed Xcode or access to the user's clipboard.
 @main
@@ -136,5 +139,162 @@ struct HistoryChecks {
         } catch {
             check(false, "index recovery: \(error)")
         }
+
+        try await runDailyBugfixChecks()
+    }
+
+    static func runDailyBugfixChecks() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ClipStore(directory: dir)
+
+        // 1. Chinese FTS5 substring, 2-char, mixed ASCII+CJK, and app-name search.
+        let meeting = try store.recordItem(.init(
+            type: .text,
+            plainText: "明天上午 10 点开会，记得带上上季度的数据报告和客户名单。",
+            previewText: "明天上午 10 点开会，记得带上上季度的数据报告和客户名单。",
+            sourceBundleID: "com.tencent.xinWeChat",
+            sourceAppName: "微信"
+        ))
+        let room = try store.recordItem(.init(
+            type: .text,
+            plainText: "会议室预订：每周三 14:00 – 15:00，A栋3楼「启明」",
+            previewText: "会议室预订：每周三 14:00 – 15:00，A栋3楼「启明」",
+            sourceBundleID: "com.apple.Notes",
+            sourceAppName: "备忘录"
+        ))
+        check(store.search("数据报告").map(\.id) == [meeting.id], "CJK 4-char mid-sentence search")
+        check(store.search("开会").map(\.id) == [meeting.id], "CJK 2-char word search")
+        check(store.search("报告数据").isEmpty, "CJK phrase search preserves character order")
+        check(store.search("微信 客户").map(\.id) == [meeting.id], "CJK app name + body AND search")
+        check(store.search("A栋3楼").map(\.id) == [room.id], "mixed ASCII and CJK search")
+
+        // Simulate upgrading an older unsegmented FTS row via repairSearchIndex().
+        var rawDB: OpaquePointer?
+        if sqlite3_open(dir.appendingPathComponent("search.sqlite").path, &rawDB) == SQLITE_OK {
+            sqlite3_exec(rawDB, "DELETE FROM item_fts", nil, nil, nil)
+            let legacySQL = """
+                INSERT INTO item_fts (text, app, item_id)
+                VALUES ('明天上午 10 点开会，记得带上上季度的数据报告和客户名单。', '微信', '\(meeting.id.uuidString)')
+                """
+            sqlite3_exec(rawDB, legacySQL, nil, nil, nil)
+            sqlite3_close(rawDB)
+        }
+        check(store.search("数据报告").isEmpty, "legacy unsegmented row fails before repair")
+        let repaired = await store.repairSearchIndex()
+        check(repaired && store.search("数据报告").first?.id == meeting.id,
+              "repairSearchIndex upgrades legacy CJK entries automatically")
+
+        // 2. Large external text (>64KB) preserves exact characterCount.
+        let largeCJK = String(repeating: "剪贴板历史测试内容", count: 8_000)
+        let largeStored = try store.recordItem(.init(
+            type: .text, plainText: largeCJK, previewText: String(largeCJK.prefix(500))
+        ))
+        check(largeStored.plainText == nil && largeStored.characterCount == largeCJK.count,
+              "external >64KB text records exact characterCount")
+
+        // 3. Retention cap evicts unpinned items even when multiple older pinned items exist.
+        let pinBoard = store.createCollection(name: "重要")
+        store.pin(itemID: meeting.id, to: pinBoard.id)
+        store.pin(itemID: room.id, to: pinBoard.id)
+        let unpinned1 = try store.recordItem(.init(type: .text, plainText: "u1", previewText: "u1"))
+        let unpinned2 = try store.recordItem(.init(type: .text, plainText: "u2", previewText: "u2"))
+        _ = await store.pruneHistory(maxItems: 1)
+        check(store.item(id: meeting.id) != nil && store.item(id: room.id) != nil
+              && store.item(id: largeStored.id) == nil && store.item(id: unpinned1.id) == nil
+              && store.item(id: unpinned2.id) != nil,
+              "multiple older pins never block maxItems eviction of unpinned history")
+
+        // 4. Collection filtering by FTS query, source app, and sort order.
+        store.pin(itemID: unpinned2.id, to: pinBoard.id)
+        store.touch(id: meeting.id)
+        store.touch(id: meeting.id)
+        check(store.queryCollection(pinBoard.id, query: "启明").map(\.id) == [room.id],
+              "collection query uses FTS for Chinese substrings")
+        check(store.queryCollection(pinBoard.id, sourceBundleID: "com.tencent.xinWeChat").map(\.id) == [meeting.id],
+              "collection query respects sourceBundleID filter")
+        check(store.queryCollection(pinBoard.id, sort: .mostUsed).first?.id == meeting.id,
+              "collection query respects sort order")
+
+        // 5. Multi-collection ⌘B togglePinSelected & Stack preloading / reverse / persistence.
+        let uiDir = dir.appendingPathComponent("ui")
+        let uiStore = try ClipStore(directory: uiDir)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let env = AppEnvironment(store: uiStore)
+        let vm = HistoryViewModel(environment: env)
+        let board1 = uiStore.createCollection(name: "工作")
+        let board2 = uiStore.createCollection(name: "个人")
+        let itemX = try uiStore.recordItem(.init(type: .text, plainText: "second-board-item", previewText: "second-board-item"))
+        let itemY = try uiStore.recordItem(.init(type: .text, plainText: "queue-second", previewText: "queue-second"))
+        uiStore.pin(itemID: itemX.id, to: board2.id)
+        vm.refresh()
+        vm.selectedID = itemX.id
+        check(vm.pinnedIDs.contains(itemX.id), "item pinned in second collection shows pinned state")
+        vm.togglePinSelected()
+        check(!vm.pinnedIDs.contains(itemX.id) && uiStore.items(in: board2.id).isEmpty && uiStore.items(in: board1.id).isEmpty,
+              "togglePinSelected on main tab unpins item from second collection instead of looping")
+
+        // Stack persistence of isReversed & isolated PasteService head preloading.
+        let isolatedMonitor = ClipboardMonitor(store: uiStore, pasteboard: pasteboard)
+        let isolatedPaste = PasteService(store: uiStore, monitor: isolatedMonitor)
+        let stackURL = uiDir.appendingPathComponent("stack-test.json")
+        let stackA = StackEngine(persistURL: stackURL)
+        isolatedPaste.observeStack(stackA)
+        stackA.add([itemX, itemY])
+        isolatedPaste.syncStackHead(stackA)
+        check(pasteboard.string(forType: .string) == "second-board-item", "adding to stack preloads head to clipboard")
+        stackA.reverse()
+        check(pasteboard.string(forType: .string) == "queue-second", "reversing stack updates preloaded clipboard head")
+        let stackB = StackEngine(persistURL: stackURL)
+        stackB.restore { uiStore.item(id: $0) }
+        check(stackB.isReversed && stackB.items.map(\.id) == [itemY.id, itemX.id],
+              "StackEngine persists and restores reversed state and order")
+
+        // 6. Image preview dispatch, Retina pixel dimensions, 3/8-digit Hex RGB, and HotkeyLabel.
+        let imgItem = try uiStore.recordItem(.init(type: .image, plainText: nil, previewText: "图片 200 × 100",
+                                                   payload: makePixelPNG(width: 200, height: 100),
+                                                   payloadExtension: "png", uti: "public.png"))
+        vm.refresh()
+        vm.selectedID = imgItem.id
+        var openedPreviewID: UUID?
+        vm.editHandler = { openedPreviewID = $0?.id }
+        vm.editSelected()
+        check(openedPreviewID == imgItem.id, "editSelected opens image preview instead of dropping images")
+
+        let retinaPb = NSPasteboard.withUniqueName()
+        defer { retinaPb.releaseGlobally() }
+        retinaPb.clearContents()
+        retinaPb.setData(makeRetinaPNG(pixelWidth: 240, pixelHeight: 120), forType: .png)
+        let capturedImg = try ClipboardMonitor.capture(from: retinaPb, sourceBundleID: nil, sourceAppName: nil)
+        check(capturedImg.previewText == "图片 240 × 120", "Retina PNG reports true pixel dimensions")
+
+        check(HexRGBA(hex: "#FFF")?.rgbLabel == "255, 255, 255", "3-digit hex RGB calculation")
+        check(HexRGBA(hex: "#0A84FF")?.rgbLabel == "10, 132, 255", "6-digit hex RGB calculation")
+        check(HexRGBA(hex: "#FF8800CC")?.rgbLabel == "255, 136, 0 · 80%", "8-digit hex RGBA calculation")
+        check(HotkeyLabel.string(keyCode: UInt32(kVK_ANSI_1), modifiers: UInt32(cmdKey)) == "⌘1"
+              && HotkeyLabel.string(keyCode: UInt32(kVK_ANSI_0), modifiers: UInt32(cmdKey)) == "⌘0"
+              && HotkeyLabel.string(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey)) == "⌘P",
+              "HotkeyLabel maps ANSI digits and letters accurately")
+    }
+
+    private static func makePixelPNG(width: Int, height: Int) -> Data {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        return rep.representation(using: .png, properties: [:])!
+    }
+
+    private static func makeRetinaPNG(pixelWidth: Int, pixelHeight: Int) -> Data {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixelWidth, pixelsHigh: pixelHeight,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        // 2x Retina DPI: point size is half the pixel dimensions.
+        rep.size = NSSize(width: CGFloat(pixelWidth) / 2, height: CGFloat(pixelHeight) / 2)
+        return rep.representation(using: .png, properties: [:])!
     }
 }

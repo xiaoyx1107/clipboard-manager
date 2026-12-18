@@ -13,10 +13,19 @@ public final class ItemEditorController: NSObject {
     private var imageView: NSImageView?
     private var titleLabel: NSTextField?
     private var editBox: NSBox?
+    private var cancelButton: NSButton?
+    private var copyButton: NSButton?
+    private var pasteButton: NSButton?
+    private var revealButton: NSButton?
     private var item: ClipItemDTO?
 
     public init(viewModel: HistoryViewModel) {
         self.viewModel = viewModel
+    }
+
+    private var isReadOnlyPreview: Bool {
+        guard let item else { return false }
+        return item.type == .image || item.type == .fileURL
     }
 
     public func show(item: ClipItemDTO?) {
@@ -26,23 +35,39 @@ public final class ItemEditorController: NSObject {
 
         let text = item.flatMap { viewModel.environment.store.fullText(for: $0) } ?? ""
         textView.string = text
+        textView.isEditable = !isReadOnlyPreview
         imageView.image = nil
+        revealButton?.isHidden = item?.type != .fileURL
 
         if let item, item.type == .image, let data = viewModel.environment.store.payloadData(for: item) {
             imageView.image = NSImage(data: data)
             imageView.isHidden = false
             editBox.isHidden = true
-            titleLabel.stringValue = "图片预览"
+            titleLabel.stringValue = item.previewText.isEmpty ? "图片预览" : item.previewText
+            window.title = "ClipDeck · 图片预览"
+        } else if let item, item.type == .fileURL {
+            imageView.isHidden = true
+            editBox.isHidden = false
+            let count = text.split(separator: "\n").count
+            titleLabel.stringValue = count > 1 ? "文件预览（共 \(count) 项）" : "文件预览"
+            window.title = "ClipDeck · 文件预览"
         } else {
             imageView.isHidden = true
             editBox.isHidden = false
             titleLabel.stringValue = item == nil ? "新建文本项" : "编辑内容"
+            window.title = item == nil ? "ClipDeck · 新建文本项" : "ClipDeck · 编辑项目"
         }
-        window.title = item == nil ? "ClipDeck · 新建文本项" : "ClipDeck · 编辑项目"
+
+        cancelButton?.title = isReadOnlyPreview ? "关闭" : "取消"
+        copyButton?.title = isReadOnlyPreview ? "复制" : "保存并复制"
+        pasteButton?.title = isReadOnlyPreview ? "粘贴" : "保存并粘贴"
+
         window.center()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        if editBox.isHidden == false { window.makeFirstResponder(textView) }
+        if editBox.isHidden == false, !isReadOnlyPreview {
+            window.makeFirstResponder(textView)
+        }
     }
 
     private func close() {
@@ -53,7 +78,17 @@ public final class ItemEditorController: NSObject {
 
     @objc private func cancel() { close() }
 
+    @objc private func revealFiles() {
+        guard let item else { return }
+        viewModel.revealInFinder(item)
+    }
+
     @objc private func saveAndCopy() {
+        if isReadOnlyPreview, let item {
+            viewModel.environment.pasteService.copy(item)
+            close()
+            return
+        }
         guard commit() else { return }
         if let item = item {
             viewModel.environment.pasteService.copy(item)
@@ -64,8 +99,13 @@ public final class ItemEditorController: NSObject {
     }
 
     @objc private func saveAndPaste() {
-        guard commit() else { return }
         let target = viewModel.environment.targetApp
+        if isReadOnlyPreview, let item {
+            close()
+            viewModel.environment.pasteService.paste(item, into: target, prepareForInjection: {})
+            return
+        }
+        guard commit() else { return }
         close()
         if let item = item {
             viewModel.environment.pasteService.paste(item, into: target, prepareForInjection: {})
@@ -126,11 +166,13 @@ public final class ItemEditorController: NSObject {
         image.imageScaling = .scaleProportionallyUpOrDown
         image.isHidden = true
 
-        let buttons = NSStackView(views: [
-            button("取消", action: #selector(cancel), key: ""),
-            button("保存并复制", action: #selector(saveAndCopy), key: "\r"),
-            button("保存并粘贴", action: #selector(saveAndPaste), key: "p"),
-        ])
+        let reveal = button("在访达中显示", action: #selector(revealFiles), key: "")
+        reveal.isHidden = true
+        let cancelBtn = button("取消", action: #selector(cancel), key: "\u{1b}")
+        let copyBtn = button("保存并复制", action: #selector(saveAndCopy), key: "\r")
+        let pasteBtn = button("保存并粘贴", action: #selector(saveAndPaste), key: "p")
+
+        let buttons = NSStackView(views: [reveal, cancelBtn, copyBtn, pasteBtn])
         buttons.orientation = .horizontal
         buttons.spacing = 10
         buttons.alignment = .right
@@ -156,6 +198,10 @@ public final class ItemEditorController: NSObject {
         textView = text
         imageView = image
         self.editBox = editBox
+        cancelButton = cancelBtn
+        copyButton = copyBtn
+        pasteButton = pasteBtn
+        revealButton = reveal
         return window
     }
 

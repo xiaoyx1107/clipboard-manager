@@ -88,8 +88,11 @@ public struct SettingsView: View {
                 Toggle("忽略机密内容（密码管理器、标记为机密的数据）", isOn: $settings.ignoreConfidential)
                 Toggle("忽略临时内容（其他应用自动生成的数据）", isOn: $settings.ignoreTransient)
                 LabeledContent("忽略的应用") {
-                    TextField("bundle id，逗号分隔", text: $settings.excludedBundleIDs)
-                        .frame(width: 240)
+                    HStack {
+                        TextField("bundle id，逗号分隔", text: $settings.excludedBundleIDs)
+                            .frame(width: 200)
+                        Button("选择应用…") { settings.pickExcludedApps() }
+                    }
                 }
                 Text("改动忽略列表后立即生效。")
                     .font(.caption)
@@ -103,10 +106,14 @@ public struct SettingsView: View {
                         Image(systemName: "pin.square")
                             .foregroundStyle(.secondary)
                         TextField("名称", text: Binding(
-                            get: { settings.pinboards.first { $0.id == board.id }?.name ?? board.name },
-                            set: { settings.rename(id: board.id, name: $0) }
+                            get: { settings.pinboardDrafts[board.id] ?? board.name },
+                            set: { settings.pinboardDrafts[board.id] = $0 }
                         ))
                         .textFieldStyle(.roundedBorder)
+                        .onSubmit { settings.commitRename(id: board.id) }
+                        if settings.hasPendingRename(for: board) {
+                            Button("保存") { settings.commitRename(id: board.id) }
+                        }
                         Text("\(board.itemCount) 项")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -122,17 +129,18 @@ public struct SettingsView: View {
                 HStack {
                     TextField("新建收藏夹名称", text: $settings.newPinboardName)
                         .textFieldStyle(.roundedBorder)
-                        Button("新建") { settings.createPinboard() }
-                        Button("刷新") { settings.refreshPinboards() }
+                        .onSubmit { settings.createPinboard() }
+                    Button("新建") { settings.createPinboard() }
+                    Button("刷新") { settings.refreshPinboards() }
                 }
             }
 
             Section("权限") {
                 LabeledContent("辅助功能（模拟粘贴）") {
-                    if settings.environment.pasteService.isAccessibilityGranted {
+                    if settings.isAccessibilityGranted {
                         Label("已授权", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     } else {
-                        Button("去授权") { settings.environment.pasteService.requestAccessibilityPermission() }
+                        Button("去授权") { settings.requestAccessibilityPermission() }
                     }
                 }
                 Text("未授权时自动降级为「仅复制」，可手动 ⌘V 粘贴。")

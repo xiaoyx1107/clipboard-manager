@@ -100,6 +100,7 @@ public final class CoreDataStack: @unchecked Sendable {
             attribute("type", .stringAttributeType, indexed: true),
             attribute("plainText", .stringAttributeType, optional: true),
             attribute("previewText", .stringAttributeType, optional: true),
+            attribute("characterCount", .integer64AttributeType, optional: true),
             attribute("createdAt", .dateAttributeType),
             attribute("lastUsedAt", .dateAttributeType, indexed: true),
             attribute("useCount", .integer32AttributeType),
@@ -169,13 +170,15 @@ public final class CoreDataStack: @unchecked Sendable {
             type: ClipContentType(rawValue: object.value(forKey: "type") as? String ?? "text") ?? .text,
             previewText: object.value(forKey: "previewText") as? String ?? "",
             plainText: object.value(forKey: "plainText") as? String,
+            characterCount: (object.value(forKey: "characterCount") as? NSNumber)?.intValue,
             createdAt: object.value(forKey: "createdAt") as? Date ?? .distantPast,
             lastUsedAt: object.value(forKey: "lastUsedAt") as? Date ?? .distantPast,
             useCount: (object.value(forKey: "useCount") as? NSNumber)?.intValue ?? 0,
             sourceBundleID: app?.value(forKey: "bundleID") as? String,
             sourceAppName: app?.value(forKey: "displayName") as? String,
             payloadPath: payload?.value(forKey: "filePath") as? String,
-            payloadUTI: payload?.value(forKey: "uti") as? String
+            payloadUTI: payload?.value(forKey: "uti") as? String,
+            payloadByteSize: (payload?.value(forKey: "byteSize") as? NSNumber)?.int64Value
         )
     }
 }

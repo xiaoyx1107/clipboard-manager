@@ -8,7 +8,11 @@ let package = Package(
         .target(name: "AppStorage", path: "Sources/AppStorage"),
         .target(name: "AppCore", dependencies: ["AppStorage"], path: "Sources/AppCore"),
         .target(name: "AppUI", dependencies: ["AppCore", "AppStorage"], path: "Sources/AppUI"),
-        .executableTarget(name: "ClipDeckChecks", dependencies: ["AppStorage", "AppCore"], path: "Tests/ClipDeckChecks"),
+        .executableTarget(
+            name: "ClipDeckChecks",
+            dependencies: ["AppUI", "AppStorage", "AppCore"],
+            path: "Tests/ClipDeckChecks"
+        ),
         .executableTarget(
             name: "ClipDeck",
             dependencies: ["AppUI", "AppCore", "AppStorage"],

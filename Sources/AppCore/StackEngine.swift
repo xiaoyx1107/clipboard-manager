@@ -65,12 +65,17 @@ public final class StackEngine: ObservableObject {
         persist()
     }
 
-    // MARK: - Crash recovery (item IDs only)
+    // MARK: - Crash recovery (item IDs + direction)
+
+    private struct PersistedState: Codable {
+        let ids: [String]
+        let isReversed: Bool
+    }
 
     private func persist() {
         guard let persistURL else { return }
-        let ids = items.map(\.id.uuidString)
-        if let data = try? JSONEncoder().encode(ids) {
+        let state = PersistedState(ids: items.map(\.id.uuidString), isReversed: isReversed)
+        if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: persistURL, options: .atomic)
         }
     }
@@ -78,11 +83,21 @@ public final class StackEngine: ObservableObject {
     /// Restores queue state; items no longer present in history are dropped.
     public func restore(resolve: (UUID) -> ClipItemDTO?) {
         guard let persistURL,
-              let data = try? Data(contentsOf: persistURL),
-              let ids = try? JSONDecoder().decode([String].self, from: data) else { return }
+              let data = try? Data(contentsOf: persistURL) else { return }
+        let ids: [String]
+        if let state = try? JSONDecoder().decode(PersistedState.self, from: data) {
+            ids = state.ids
+            isReversed = state.isReversed
+        } else if let legacyIDs = try? JSONDecoder().decode([String].self, from: data) {
+            ids = legacyIDs
+            isReversed = false
+        } else {
+            return
+        }
         items = ids.compactMap { raw in
             guard let uuid = UUID(uuidString: raw) else { return nil }
             return resolve(uuid)
         }
+        if items.isEmpty { isReversed = false }
     }
 }

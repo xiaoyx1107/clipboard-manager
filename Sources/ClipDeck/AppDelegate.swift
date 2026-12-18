@@ -16,7 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var pauseMenuItem: NSMenuItem?
+    private var pasteStackMenuItem: NSMenuItem?
     private var recordingSubscription: AnyCancellable?
+    private var stackSubscription: AnyCancellable?
+    private var settingsCloseObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -43,13 +46,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recordingSubscription = env.recording.$isPaused.sink { [weak self] paused in
                 self?.updatePauseMenu(paused)
             }
+            stackSubscription = env.stack.$items.sink { [weak self] items in
+                self?.updateStackIntegration(count: items.count)
+            }
             settingsViewModel?.onHotkeyChanged = { [weak self] hotkey in
                 self?.registerHotkey(hotkey)
                 self?.updateStatusMenu()
+                self?.updateStackIntegration(count: env.stack.items.count)
             }
 
             registerHotkey(HotkeyManager.Hotkey.load())
             setupStatusItem()
+            updateStatusMenu()
+            updateStackIntegration(count: env.stack.items.count)
         } catch {
             let alert = NSAlert()
             alert.alertStyle = .critical
@@ -76,10 +85,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
         let show = NSMenuItem(title: "显示剪贴板面板", action: #selector(togglePanel), keyEquivalent: "")
+        let pasteNext = NSMenuItem(title: "粘贴队列下一项 (⌃⇧V)", action: #selector(pasteNextFromStack), keyEquivalent: "")
+        pasteNext.isHidden = true
+        pasteStackMenuItem = pasteNext
         let pause = NSMenuItem(title: "暂停记录", action: #selector(toggleRecording), keyEquivalent: "")
         pauseMenuItem = pause
         menu.items = [
             show,
+            pasteNext,
             NSMenuItem(title: "新建文本项…", action: #selector(newTextItem), keyEquivalent: ""),
             NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ","),
             .separator(),
@@ -90,6 +103,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for menuItem in menu.items { menuItem.target = self }
         updatePauseMenu(environment?.recording.isPaused ?? false)
         return menu
+    }
+
+    private func updateStackIntegration(count: Int) {
+        if count > 0 {
+            pasteStackMenuItem?.title = "粘贴队列下一项（剩余 \(count) 项，⌃⇧V）"
+            pasteStackMenuItem?.isHidden = false
+            hotkeyManager.setStackAction { [weak self] in self?.pasteNextFromStack() }
+        } else {
+            pasteStackMenuItem?.isHidden = true
+            hotkeyManager.setStackAction(nil)
+        }
     }
 
     private func updateStatusMenu() {
@@ -107,6 +131,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func togglePanel() {
         panelController?.toggle()
+    }
+
+    @objc func pasteNextFromStack() {
+        guard let env = environment else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let target = (frontmost?.bundleIdentifier != Bundle.main.bundleIdentifier ? frontmost : nil) ?? env.targetApp
+        if panelController != nil {
+            _ = env.pasteService.pasteNextFromStack(env.stack, into: target) { [weak self] in
+                self?.panelController?.hide()
+            }
+        } else {
+            _ = env.pasteService.pasteNextFromStack(env.stack, into: target)
+        }
+        viewModel?.refresh()
     }
 
     @objc func newTextItem() {
@@ -131,7 +169,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.isReleasedWhenClosed = false
             window.center()
             settingsWindow = window
+            settingsCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.settingsViewModel?.commitAllPendingRenames()
+                }
+            }
         }
+        settingsViewModel.refreshAccessibilityStatus()
         settingsViewModel.refreshPinboards()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
