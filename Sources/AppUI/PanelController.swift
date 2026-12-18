@@ -13,6 +13,8 @@ public final class PanelController: NSObject, NSWindowDelegate {
     let layout = PanelLayout()
     private let panel: NSPanel
     private let viewModel: HistoryViewModel
+    public weak var itemPopover: ItemEditorController?
+    private var targetPanelFrame: NSRect?
     private nonisolated(unsafe) var eventMonitor: Any?
     private nonisolated(unsafe) var outsideClickMonitor: Any?
     private nonisolated(unsafe) var appSwitchObserver: NSObjectProtocol?
@@ -87,6 +89,32 @@ public final class PanelController: NSObject, NSWindowDelegate {
         panel.contentView = nil
     }
 
+    var window: NSPanel { panel }
+
+    var restingPanelFrame: NSRect { targetPanelFrame ?? panel.frame }
+
+    var currentScreenVisibleFrame: NSRect? {
+        let frame = restingPanelFrame
+        return NSScreen.screens.first { $0.frame.intersects(frame) }?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+    }
+
+    func cardScreenRect(at index: Int) -> NSRect? {
+        guard var rect = layout.scrollMetrics.cardScreenRect(at: index, side: layout.cardSide) else {
+            return nil
+        }
+        // Compensate if queried while the panel is still sliding into its resting frame.
+        if let resting = targetPanelFrame {
+            rect.origin.y += (resting.minY - panel.frame.minY)
+        }
+        return rect
+    }
+
+    func restoreKeyFocus() {
+        guard panel.isVisible else { return }
+        panel.makeKeyAndOrderFront(nil)
+    }
+
     public func toggle() {
         if panel.isVisible { hide() } else { show() }
     }
@@ -130,6 +158,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
 
     public func hide() {
         guard panel.isVisible else { return }
+        itemPopover?.close(restorePanelFocus: false)
         viewModel.isPanelVisible = false
         animationToken += 1
         let token = animationToken
@@ -206,7 +235,9 @@ public final class PanelController: NSObject, NSWindowDelegate {
         let stored = UserDefaults.standard.double(forKey: "panelHeightPercent")
         let percent = (25...100).contains(stored) ? stored : 30
         let height = full.height * percent / 100
-        panel.setFrame(NSRect(x: full.minX, y: full.minY, width: full.width, height: height), display: true)
+        let target = NSRect(x: full.minX, y: full.minY, width: full.width, height: height)
+        targetPanelFrame = target
+        panel.setFrame(target, display: true)
     }
 
     // MARK: - Panel input
@@ -231,7 +262,9 @@ public final class PanelController: NSObject, NSWindowDelegate {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.panel.isVisible, !self.isPresentingModal else { return }
-                    if !NSMouseInRect(NSEvent.mouseLocation, self.panel.frame, false) {
+                    let mouse = NSEvent.mouseLocation
+                    if !NSMouseInRect(mouse, self.panel.frame, false),
+                       !(self.itemPopover?.containsScreenPoint(mouse) ?? false) {
                         self.hide()
                     }
                 }
@@ -276,8 +309,12 @@ public final class PanelController: NSObject, NSWindowDelegate {
         let plainModifiers = flags.subtracting([.shift, .capsLock])
 
         switch event.keyCode {
-        case 53: // Esc returns to the strip before closing the panel.
+        case 53: // Esc closes the anchored preview/editor first, then clears search, then hides the panel.
             if (searchField?.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
+            if itemPopover?.isVisible == true {
+                itemPopover?.close(restorePanelFocus: true)
+                return true
+            }
             if !vm.query.isEmpty {
                 vm.query = ""
                 // The field is being edited, so SwiftUI will not push the empty
@@ -296,7 +333,12 @@ public final class PanelController: NSObject, NSWindowDelegate {
             }
             return true
         case 36, 76: // return / keypad enter
-            if hasShift { vm.addSelectedToStack() } else { vm.pasteSelected(plainText: hasOption) { [weak self] in self?.hide() } }
+            if hasShift {
+                vm.addSelectedToStack()
+            } else {
+                itemPopover?.close(restorePanelFocus: false)
+                vm.pasteSelected(plainText: hasOption) { [weak self] in self?.hide() }
+            }
             return true
         case 126 where plainModifiers == .command: vm.selectFirst(); return true
         case 125 where plainModifiers == .command: vm.selectLast(); return true
@@ -339,7 +381,8 @@ public final class PanelController: NSObject, NSWindowDelegate {
         case 123: vm.moveSelection(by: -1); return true // ←
         case 124: vm.moveSelection(by: 1); return true  // →
         case 49 where plainModifiers.isEmpty:
-            if hasShift { vm.toggleMultiSelect() } else { vm.editSelected() }
+            if event.isARepeat { return true }
+            if hasShift { vm.toggleMultiSelect() } else { vm.togglePreviewSelected() }
             return true
         case 48: focusSearchField(); return true // Tab: back to search
         default:
@@ -394,7 +437,9 @@ public final class PanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
-        guard !isPresentingModal, NSApp.modalWindow == nil else { return }
+        guard !isPresentingModal,
+              NSApp.modalWindow == nil,
+              itemPopover?.isKeyOrActivating != true else { return }
         hide()
     }
 }

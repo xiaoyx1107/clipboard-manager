@@ -231,7 +231,7 @@ public struct HistoryView: View {
             Divider()
             // Reference only.
             Text("↵ 粘贴    ⌥↵ 纯文本    ⇧↵ 加入队列    ⌘1–9 直选")
-            Text("空格 编辑/预览    ⇧空格 多选    ⌘B 收藏    ⌫ 删除")
+            Text("空格 预览    ⌘E 编辑    ⇧空格 多选    ⌘B 收藏    ⌫ 删除")
             Text("←→ 选择    Home/End 首尾    Fn+↑↓ 翻页    ⌘F 搜索    esc 关闭")
         } label: {
             Image(systemName: "ellipsis")
@@ -279,7 +279,7 @@ public struct HistoryView: View {
     /// Scrolls requested, kept for the navigation benchmark.
     @MainActor static var scrollCount = 0
     // Reserve room inside the scroll view for the focus ring at both ends.
-    fileprivate static let ringInset: CGFloat = 6
+    static let ringInset: CGFloat = 6
 
     private var cardStrip: some View {
         GeometryReader { geometry in
@@ -308,6 +308,9 @@ public struct HistoryView: View {
             ))
             .onChange(of: visibleCards, initial: true) { _, count in
                 panelController.layout.visibleCards = count
+            }
+            .onChange(of: side, initial: true) { _, newSide in
+                panelController.layout.cardSide = newSide
             }
             .overlay {
                 if viewModel.items.isEmpty {
@@ -385,9 +388,15 @@ public struct HistoryView: View {
             viewModel.addSelectedToStack()
         }
         Divider()
-        Button(item.type == .image || item.type == .fileURL ? "预览…" : "编辑…") {
+        Button("快速预览 (空格)") {
             panelController.selectCard(item.id)
-            viewModel.editSelected()
+            viewModel.togglePreviewSelected()
+        }
+        if item.type != .image && item.type != .fileURL {
+            Button("编辑… (⌘E)") {
+                panelController.selectCard(item.id)
+                viewModel.editSelected()
+            }
         }
         if item.type == .link {
             Button("在浏览器中打开") { viewModel.openLink(item) }

@@ -37,7 +37,9 @@ public final class HistoryViewModel: ObservableObject {
     /// The search box is a bare icon until used; true shows the field.
     @Published public var searchExpanded = false
 
-    /// Opens the editor for an item (nil = new text item); wired by the app delegate.
+    /// Toggles the anchored quick-preview popover above the selected card (`Space`).
+    public var previewHandler: ((ClipItemDTO) -> Void)?
+    /// Opens the anchored inline editor for an item (`nil` = new text item, `⌘E` / `⌘N`).
     public var editHandler: ((ClipItemDTO?) -> Void)?
     /// Opens the settings window; wired by the app delegate.
     public var openSettingsHandler: (() -> Void)?
@@ -229,7 +231,16 @@ public final class HistoryViewModel: ObservableObject {
         if copied { multiSelection = [] }
     }
 
-    // MARK: - Edit / create / quick actions
+    // MARK: - Preview / edit / create / quick actions
+
+    public func togglePreviewSelected() {
+        guard let item = selectedItem else { return }
+        if let previewHandler {
+            previewHandler(item)
+        } else {
+            editHandler?(item)
+        }
+    }
 
     public func editSelected() {
         guard let item = selectedItem else { return }

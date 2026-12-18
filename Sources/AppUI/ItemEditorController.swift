@@ -1,214 +1,1096 @@
 import AppCore
 import AppKit
 import AppStorage
-import SwiftUI
+import Carbon
+import Combine
+import QuartzCore
 
-/// Small window to view/edit an item's text before copying or pasting.
-/// `item == nil` creates a new text item.
+/// Paste-style floating card popover anchored directly above the selected clipboard card.
+/// Supports quick preview (`Space`, follows `←`/`→` navigation while keeping the main strip focused)
+/// and in-place editing (`⌘E`, `⌘N`, or clicking inside the preview text).
 @MainActor
-public final class ItemEditorController: NSObject {
+public final class ItemEditorController: NSObject, NSTextViewDelegate {
+    public enum Mode: Equatable {
+        case preview
+        case edit
+    }
+
     private let viewModel: HistoryViewModel
-    private var window: NSWindow?
-    private var textView: NSTextView?
+    public weak var panelController: PanelController? {
+        didSet { attachScrollFollow() }
+    }
+
+    private var panel: AnchoredPopoverPanel?
+    private var bubbleView: PopoverBubbleView?
+    private var headerBar: PopoverHeaderView?
+    private var scrollView: NSScrollView?
+    private var textView: EditorTextView?
     private var imageView: NSImageView?
-    private var titleLabel: NSTextField?
-    private var editBox: NSBox?
-    private var cancelButton: NSButton?
-    private var copyButton: NSButton?
-    private var pasteButton: NSButton?
-    private var revealButton: NSButton?
-    private var item: ClipItemDTO?
+    private var swatchView: NSView?
+    private var footerLabel: NSTextField?
+    private var hintLabel: NSTextField?
 
-    public init(viewModel: HistoryViewModel) {
+    private var actionLeadingButton: NSButton?
+    private var actionMiddleButton: NSButton?
+    private var actionPrimaryButton: NSButton?
+    private var expandButton: NSButton?
+
+    public private(set) var item: ClipItemDTO?
+    public private(set) var mode: Mode = .preview
+    public private(set) var isExpanded = false
+    private(set) var isActivatingPopover = false
+    private var loadedText = ""
+
+    private var selectionSubscription: AnyCancellable?
+    private var itemsSubscription: AnyCancellable?
+
+    private static let headerHeight: CGFloat = 36
+    private static let footerHeight: CGFloat = 22
+    private static let arrowHeight: CGFloat = 9
+    private static let cornerRadius: CGFloat = 14
+
+    public init(viewModel: HistoryViewModel, panelController: PanelController? = nil) {
         self.viewModel = viewModel
+        self.panelController = panelController
+        super.init()
+        observeSelection()
+        attachScrollFollow()
     }
 
-    private var isReadOnlyPreview: Bool {
-        guard let item else { return false }
-        return item.type == .image || item.type == .fileURL
+    public var isVisible: Bool {
+        panel?.isVisible == true
     }
 
+    var isKeyOrActivating: Bool {
+        isActivatingPopover || panel?.isKeyWindow == true
+    }
+
+    func containsScreenPoint(_ point: NSPoint) -> Bool {
+        guard let panel, panel.isVisible else { return false }
+        return NSMouseInRect(point, panel.frame, false)
+    }
+
+    /// Exposed for automated tests verifying prefilled text and frame bounds.
+    package var displayedText: String {
+        textView?.string ?? ""
+    }
+
+    package var currentPanelSize: NSSize? {
+        panel?.frame.size
+    }
+
+    package func renderSnapshot(appearance: NSAppearance.Name = .darkAqua) -> Data? {
+        guard let panel, let content = panel.contentView else { return nil }
+        panel.appearance = NSAppearance(named: appearance)
+        content.layoutSubtreeIfNeeded()
+        content.needsDisplay = true
+        let size = content.bounds.size
+        let scale = max(2.0, panel.backingScaleFactor)
+        guard size.width > 0, size.height > 0,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: Int(size.width * scale),
+                  pixelsHigh: Int(size.height * scale),
+                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+              ),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.scaleBy(x: scale, y: scale)
+        content.displayIgnoringOpacity(content.bounds, in: ctx)
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    // MARK: - Presentation
+
+    /// Toggles quick preview above the selected card (`Space`).
+    public func togglePreview(item: ClipItemDTO) {
+        if isVisible, mode == .preview, self.item?.id == item.id {
+            close()
+            return
+        }
+        present(item: item, mode: .preview)
+    }
+
+    /// Opens an item for editing (`⌘E`), read-only preview for image/file, or new text (`item == nil`, `⌘N`).
     public func show(item: ClipItemDTO?) {
+        if let item, item.type == .image || item.type == .fileURL {
+            present(item: item, mode: .preview)
+        } else {
+            present(item: item, mode: .edit)
+        }
+    }
+
+    /// Switches an open text/link/color preview directly into in-place edit mode.
+    public func enterEditMode() {
+        guard isVisible, isEditableItem(item) else { return }
+        guard mode != .edit else {
+            focusEditor()
+            return
+        }
+        mode = .edit
+        applyModeConfiguration(placeCaretAtEnd: true)
+        focusEditor()
+    }
+
+    public func present(item: ClipItemDTO?, mode requestedMode: Mode) {
+        ensurePanelBuilt()
+        guard let panel else { return }
+
+        let resolvedMode: Mode = isEditableItem(item) ? requestedMode : .preview
         self.item = item
-        if window == nil { window = buildWindow() }
-        guard let window, let textView, let imageView, let titleLabel, let editBox else { return }
+        self.mode = resolvedMode
 
-        let text = item.flatMap { viewModel.environment.store.fullText(for: $0) } ?? ""
-        textView.string = text
-        textView.isEditable = !isReadOnlyPreview
+        populateContent(for: item)
+        applyModeConfiguration(placeCaretAtEnd: true)
+        positionPopover(animated: false)
+
+        if let hostWindow = panelController?.window, hostWindow.isVisible {
+            if panel.parent !== hostWindow {
+                panel.parent?.removeChildWindow(panel)
+                hostWindow.addChildWindow(panel, ordered: .above)
+            }
+        }
+
+        if resolvedMode == .edit {
+            focusEditor()
+        } else {
+            panel.orderFront(nil)
+            // Keep key focus on the main strip so ←/→/Space/Return work seamlessly.
+            panelController?.restoreKeyFocus()
+        }
+    }
+
+    public func close(restorePanelFocus: Bool = true) {
+        guard let panel, panel.isVisible else { return }
+        isExpanded = false
+        panel.parent?.removeChildWindow(panel)
+        panel.orderOut(nil)
+        if restorePanelFocus {
+            panelController?.restoreKeyFocus()
+        }
+    }
+
+    private func isEditableItem(_ candidate: ClipItemDTO?) -> Bool {
+        guard let candidate else { return true } // nil == create new text item
+        return candidate.type != .image && candidate.type != .fileURL
+    }
+
+    private func focusEditor() {
+        guard let panel, let textView else { return }
+        isActivatingPopover = true
+        textView.markFocusedNow()
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(textView)
+        isActivatingPopover = false
+    }
+
+    // MARK: - Follow selection & horizontal scroll
+
+    private func observeSelection() {
+        selectionSubscription = viewModel.selection.$selectedID.sink { [weak self] newID in
+            guard let self, self.isVisible else { return }
+            // Dispatch after `ScrollFollower` reveals the card in the scroll view.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isVisible else { return }
+                guard let newID, let nextItem = self.viewModel.items.first(where: { $0.id == newID }) else {
+                    if self.item != nil { self.close() }
+                    return
+                }
+                guard self.item?.id != nextItem.id else {
+                    self.positionPopover(animated: false)
+                    return
+                }
+                if self.mode == .preview {
+                    self.item = nextItem
+                    self.populateContent(for: nextItem)
+                    self.applyModeConfiguration(placeCaretAtEnd: false)
+                    self.positionPopover(animated: false)
+                } else if self.item != nil {
+                    // Clicking another card while editing closes the editor cleanly.
+                    self.close()
+                }
+            }
+        }
+
+        itemsSubscription = viewModel.$items.sink { [weak self] updatedItems in
+            guard let self, self.isVisible, let current = self.item else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isVisible else { return }
+                if let refreshed = updatedItems.first(where: { $0.id == current.id }) {
+                    if self.mode == .preview, refreshed != current {
+                        self.item = refreshed
+                        self.populateContent(for: refreshed)
+                        self.applyModeConfiguration(placeCaretAtEnd: false)
+                    }
+                    self.positionPopover(animated: false)
+                } else if self.mode == .preview {
+                    if let selected = self.viewModel.selectedItem {
+                        self.item = selected
+                        self.populateContent(for: selected)
+                        self.applyModeConfiguration(placeCaretAtEnd: false)
+                        self.positionPopover(animated: false)
+                    } else {
+                        self.close()
+                    }
+                }
+            }
+        }
+    }
+
+    private func attachScrollFollow() {
+        panelController?.layout.scrollMetrics.onScroll = { [weak self] in
+            guard let self, self.isVisible else { return }
+            self.positionPopover(animated: false)
+        }
+    }
+
+    // MARK: - Content population & sizing
+
+    private func resolveFullText(for item: ClipItemDTO?) -> String {
+        guard let item else { return "" }
+        if let stored = viewModel.environment.store.fullText(for: item), !stored.isEmpty {
+            return stored
+        }
+        if let plain = item.plainText, !plain.isEmpty {
+            return plain
+        }
+        return item.type == .image ? "" : item.previewText
+    }
+
+    private func populateContent(for item: ClipItemDTO?) {
+        guard let textView, let imageView, let scrollView, let swatchView, let headerBar else { return }
+
+        let fontSize = CGFloat(viewModel.environment.preferences.cardPreviewFontSize)
+        textView.font = item?.type == .color || item?.type == .link
+            ? NSFont.monospacedSystemFont(ofSize: max(12, fontSize), weight: .regular)
+            : NSFont.systemFont(ofSize: max(13, fontSize))
+
+        headerBar.backgroundColor = headerNSColor(for: item)
+        headerBar.titleLabel.stringValue = headerTitle(for: item)
+
         imageView.image = nil
-        revealButton?.isHidden = item?.type != .fileURL
+        swatchView.isHidden = true
 
-        if let item, item.type == .image, let data = viewModel.environment.store.payloadData(for: item) {
-            imageView.image = NSImage(data: data)
+        if let item, item.type == .image {
+            scrollView.isHidden = true
             imageView.isHidden = false
-            editBox.isHidden = true
-            titleLabel.stringValue = item.previewText.isEmpty ? "图片预览" : item.previewText
-            window.title = "ClipDeck · 图片预览"
-        } else if let item, item.type == .fileURL {
-            imageView.isHidden = true
-            editBox.isHidden = false
-            let count = text.split(separator: "\n").count
-            titleLabel.stringValue = count > 1 ? "文件预览（共 \(count) 项）" : "文件预览"
-            window.title = "ClipDeck · 文件预览"
+            if let data = viewModel.environment.store.payloadData(for: item) {
+                imageView.image = NSImage(data: data)
+            } else {
+                imageView.image = viewModel.media.thumbnailSlot(for: item.id).image
+            }
+            loadedText = ""
+            textView.string = ""
         } else {
             imageView.isHidden = true
-            editBox.isHidden = false
-            titleLabel.stringValue = item == nil ? "新建文本项" : "编辑内容"
-            window.title = item == nil ? "ClipDeck · 新建文本项" : "ClipDeck · 编辑项目"
+            scrollView.isHidden = false
+            let fullText = resolveFullText(for: item)
+            loadedText = fullText
+            textView.string = fullText
+
+            if let item, item.type == .color {
+                let hex = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let rgba = HexRGBA(hex: hex) {
+                    swatchView.isHidden = false
+                    swatchView.layer?.backgroundColor = NSColor(
+                        srgbRed: CGFloat(rgba.r) / 255,
+                        green: CGFloat(rgba.g) / 255,
+                        blue: CGFloat(rgba.b) / 255,
+                        alpha: CGFloat(rgba.a) / 255
+                    ).cgColor
+                }
+            }
+        }
+        updateFooter()
+    }
+
+    private func applyModeConfiguration(placeCaretAtEnd: Bool) {
+        guard let textView, let headerBar,
+              let leading = actionLeadingButton,
+              let middle = actionMiddleButton,
+              let primary = actionPrimaryButton,
+              let expand = expandButton else { return }
+
+        headerBar.titleLabel.stringValue = headerTitle(for: item)
+        expand.image = NSImage(
+            systemSymbolName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            accessibilityDescription: isExpanded ? "收起" : "展开"
+        )
+        expand.toolTip = isExpanded ? "恢复卡片大小" : "展开视图"
+
+        switch mode {
+        case .preview:
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.onClickInPreview = isEditableItem(item) ? { [weak self] in
+                self?.enterEditMode()
+            } : nil
+
+            switch item?.type {
+            case .image:
+                leading.isHidden = true
+                middle.title = "复制"
+                middle.action = #selector(copyCurrent)
+                middle.isHidden = false
+                primary.title = "粘贴"
+                primary.action = #selector(pasteCurrent)
+                primary.isHidden = false
+            case .fileURL:
+                leading.isHidden = true
+                middle.title = "访达"
+                middle.action = #selector(revealFiles)
+                middle.isHidden = false
+                primary.title = "粘贴"
+                primary.action = #selector(pasteCurrent)
+                primary.isHidden = false
+            case .link:
+                leading.title = "打开"
+                leading.action = #selector(openCurrentLink)
+                leading.isHidden = false
+                middle.title = "编辑"
+                middle.action = #selector(switchToEdit)
+                middle.isHidden = false
+                primary.title = "粘贴"
+                primary.action = #selector(pasteCurrent)
+                primary.isHidden = false
+            default:
+                leading.isHidden = true
+                middle.title = "编辑"
+                middle.action = #selector(switchToEdit)
+                middle.isHidden = false
+                primary.title = "粘贴"
+                primary.action = #selector(pasteCurrent)
+                primary.isHidden = false
+            }
+
+            textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
+
+        case .edit:
+            textView.isEditable = true
+            textView.isSelectable = true
+            textView.onClickInPreview = nil
+
+            leading.title = "取消"
+            leading.action = #selector(cancelTapped)
+            leading.isHidden = false
+            middle.title = "保存"
+            middle.action = #selector(saveOnly)
+            middle.isHidden = false
+            primary.title = "粘贴"
+            primary.action = #selector(saveAndPaste)
+            primary.isHidden = false
+
+            if placeCaretAtEnd {
+                let length = (textView.string as NSString).length
+                textView.setSelectedRange(NSRange(location: length, length: 0))
+                textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
+            }
+        }
+        updateFooter()
+        layoutContent()
+    }
+
+    private func desiredCardSize() -> NSSize {
+        let baseSide = max(220, panelController?.layout.cardSide ?? HistoryView.cardSide)
+        if isExpanded {
+            return NSSize(width: 430, height: 330 + Self.arrowHeight)
+        }
+        if let item, item.type == .image, let image = imageView?.image, image.size.width > 0, image.size.height > 0 {
+            // Fit proportionally within a compact card box so screenshots never blow up huge.
+            let ratio = image.size.width / image.size.height
+            let minSide = baseSide + 16
+            let maxWidth: CGFloat = 300
+            let maxBodyHeight: CGFloat = 264
+            let width = min(maxWidth, max(minSide, (baseSide - 24) * ratio + 24))
+            let bodyHeight = min(maxBodyHeight, max(minSide, (width - 24) / max(ratio, 0.35) + Self.headerHeight + Self.footerHeight + 20))
+            return NSSize(width: width.rounded(), height: (bodyHeight + Self.arrowHeight).rounded())
+        }
+        // Same square card proportion as the underlying clipboard card (+8 pt halo on each side).
+        let width = (baseSide + 16).rounded()
+        let bodyHeight = (baseSide + 20).rounded()
+        return NSSize(width: width, height: bodyHeight + Self.arrowHeight)
+    }
+
+    func positionPopover(animated: Bool) {
+        guard let panel, let bubbleView else { return }
+        let size = desiredCardSize()
+        let baseSide = max(220, panelController?.layout.cardSide ?? HistoryView.cardSide)
+
+        let anchorRect: NSRect
+        if let item,
+           let index = viewModel.items.firstIndex(where: { $0.id == item.id }),
+           let cardRect = panelController?.cardScreenRect(at: index) {
+            anchorRect = cardRect
+        } else if let firstRect = panelController?.cardScreenRect(at: 0) {
+            anchorRect = firstRect
+        } else if let hostFrame = panelController?.restingPanelFrame {
+            anchorRect = NSRect(
+                x: hostFrame.minX + PanelController.margin + HistoryView.inset,
+                y: hostFrame.minY + 18,
+                width: baseSide,
+                height: baseSide
+            )
+        } else {
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            anchorRect = NSRect(x: screen.midX - baseSide / 2, y: screen.minY + 40, width: baseSide, height: baseSide)
         }
 
-        cancelButton?.title = isReadOnlyPreview ? "关闭" : "取消"
-        copyButton?.title = isReadOnlyPreview ? "复制" : "保存并复制"
-        pasteButton?.title = isReadOnlyPreview ? "粘贴" : "保存并粘贴"
+        let screen = NSScreen.screens.first { $0.frame.intersects(anchorRect) }?.visibleFrame
+            ?? panelController?.currentScreenVisibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        window.center()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        if editBox.isHidden == false, !isReadOnlyPreview {
-            window.makeFirstResponder(textView)
+        let rawX = (anchorRect.midX - size.width / 2).rounded()
+        let clampedX = min(
+            max(rawX, screen.minX + PanelController.margin),
+            screen.maxX - PanelController.margin - size.width
+        )
+        // Sit right above the top edge of the selected card, clamped below the menu bar.
+        let rawY = (anchorRect.maxY + 6).rounded()
+        let clampedY = min(
+            max(rawY, screen.minY + 8),
+            screen.maxY - size.height - 8
+        )
+
+        let targetFrame = NSRect(x: clampedX, y: clampedY, width: size.width, height: size.height)
+        bubbleView.arrowX = min(max(anchorRect.midX - clampedX, 24), size.width - 24)
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.setFrame(targetFrame, display: true)
+        }
+        layoutContent()
+    }
+
+    private func layoutContent() {
+        guard let panel, let bubbleView, let headerBar,
+              let scrollView, let textView, let imageView, let swatchView,
+              let footerLabel, let hintLabel else { return }
+
+        let bounds = NSRect(origin: .zero, size: panel.frame.size)
+        bubbleView.frame = bounds
+        bubbleView.needsDisplay = true
+
+        let cardRect = NSRect(
+            x: 0,
+            y: Self.arrowHeight,
+            width: bounds.width,
+            height: max(100, bounds.height - Self.arrowHeight)
+        )
+        bubbleView.containerView.frame = cardRect
+
+        headerBar.frame = NSRect(
+            x: 0,
+            y: cardRect.height - Self.headerHeight,
+            width: cardRect.width,
+            height: Self.headerHeight
+        )
+        headerBar.layoutControls()
+
+        let footerY: CGFloat = 0
+        footerLabel.frame = NSRect(x: 10, y: footerY + 4, width: cardRect.width * 0.54, height: 15)
+        hintLabel.frame = NSRect(
+            x: cardRect.width * 0.54,
+            y: footerY + 4,
+            width: cardRect.width * 0.46 - 10,
+            height: 15
+        )
+
+        var contentTop = cardRect.height - Self.headerHeight - 6
+        let contentBottom = Self.footerHeight + 2
+
+        if !swatchView.isHidden {
+            let swatchHeight: CGFloat = 36
+            swatchView.frame = NSRect(
+                x: 10,
+                y: contentTop - swatchHeight,
+                width: cardRect.width - 20,
+                height: swatchHeight
+            )
+            contentTop -= (swatchHeight + 6)
+        }
+
+        let bodyRect = NSRect(
+            x: 6,
+            y: contentBottom,
+            width: max(80, cardRect.width - 12),
+            height: max(60, contentTop - contentBottom)
+        )
+
+        imageView.frame = bodyRect.insetBy(dx: 6, dy: 4)
+        scrollView.frame = bodyRect
+
+        // Synchronize NSTextView container width explicitly so text always wraps and renders immediately.
+        let textWidth = max(60, scrollView.contentSize.width)
+        textView.minSize = NSSize(width: textWidth, height: bodyRect.height)
+        textView.maxSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        if abs(textView.frame.width - textWidth) > 0.5 {
+            textView.setFrameSize(NSSize(width: textWidth, height: max(textView.frame.height, bodyRect.height)))
+        }
+        if let layoutManager = textView.layoutManager, let container = textView.textContainer {
+            layoutManager.ensureLayout(for: container)
         }
     }
 
-    private func close() {
-        window?.orderOut(nil)
+    // MARK: - Header / footer metadata
+
+    private func headerTitle(for item: ClipItemDTO?) -> String {
+        guard let item else { return "新建文本" }
+        if mode == .edit {
+            return "编辑\(item.type.displayName)"
+        }
+        return item.type.displayName
     }
 
-    // MARK: - Actions
+    private static let sourcePalette: [NSColor] = [
+        "#B04449", "#AB5524", "#906711", "#627921", "#388043", "#16805B",
+        "#117A81", "#306EAC", "#515EB4", "#7954A4", "#994D8F", "#AD436B",
+    ].compactMap { hex in
+        guard let rgba = HexRGBA(hex: hex) else { return nil }
+        return NSColor(
+            srgbRed: CGFloat(rgba.r) / 255,
+            green: CGFloat(rgba.g) / 255,
+            blue: CGFloat(rgba.b) / 255,
+            alpha: 1
+        )
+    }
 
-    @objc private func cancel() { close() }
+    private func headerNSColor(for item: ClipItemDTO?) -> NSColor {
+        let fallback = NSColor(srgbRed: 0.30, green: 0.36, blue: 0.45, alpha: 1)
+        guard let bundleID = item?.sourceBundleID,
+              let hue = viewModel.media.sourceIconSlot(forBundleID: bundleID).sourceHue,
+              !Self.sourcePalette.isEmpty else {
+            return fallback
+        }
+        let count = Self.sourcePalette.count
+        return Self.sourcePalette[Int((hue * CGFloat(count)).rounded()) % count]
+    }
+
+    private func updateFooter() {
+        guard let footerLabel, let hintLabel else { return }
+        if mode == .edit {
+            footerLabel.stringValue = "\(currentText.count) 个字符"
+            hintLabel.stringValue = "⌘↵ 保存 · Esc 取消"
+            return
+        }
+        guard let item else {
+            footerLabel.stringValue = "0 个字符"
+            hintLabel.stringValue = "⌘↵ 保存"
+            return
+        }
+        switch item.type {
+        case .image:
+            let dims = item.previewText.hasPrefix("图片 ")
+                ? String(item.previewText.dropFirst(3))
+                : item.previewText
+            if let bytes = item.payloadByteSize {
+                let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+                footerLabel.stringValue = "\(dims) · \(sizeStr)"
+            } else {
+                footerLabel.stringValue = dims
+            }
+            hintLabel.stringValue = "↵ 粘贴 · Space 关闭"
+        case .color:
+            let hex = loadedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            footerLabel.stringValue = "RGB " + (HexRGBA(hex: hex)?.rgbLabel ?? "—")
+            hintLabel.stringValue = "点击或 ⌘E 编辑"
+        case .fileURL:
+            let count = loadedText.split(separator: "\n").count
+            footerLabel.stringValue = count > 1 ? "共 \(count) 个文件" : "文件"
+            hintLabel.stringValue = "↵ 粘贴 · Space 关闭"
+        default:
+            footerLabel.stringValue = "\(loadedText.count) 个字符"
+            hintLabel.stringValue = "点击或 ⌘E 编辑"
+        }
+    }
+
+    public func textDidChange(_ notification: Notification) {
+        updateFooter()
+    }
+
+    // MARK: - User actions
+
+    private var currentText: String { textView?.string ?? "" }
+
+    @objc private func toggleExpanded() {
+        isExpanded.toggle()
+        applyModeConfiguration(placeCaretAtEnd: false)
+        positionPopover(animated: true)
+    }
+
+    @objc private func switchToEdit() {
+        enterEditMode()
+    }
+
+    @objc private func cancelTapped() {
+        close(restorePanelFocus: true)
+    }
 
     @objc private func revealFiles() {
         guard let item else { return }
         viewModel.revealInFinder(item)
     }
 
-    @objc private func saveAndCopy() {
-        if isReadOnlyPreview, let item {
-            viewModel.environment.pasteService.copy(item)
-            close()
-            return
+    @objc private func openCurrentLink() {
+        guard let item else { return }
+        viewModel.openLink(item)
+    }
+
+    @objc private func copyCurrent() {
+        guard let item else { return }
+        viewModel.environment.pasteService.copy(item)
+        viewModel.statusMessage = "已复制到剪贴板"
+        close(restorePanelFocus: true)
+    }
+
+    @objc private func pasteCurrent() {
+        guard let item else { return }
+        let target = viewModel.environment.targetApp
+        close(restorePanelFocus: false)
+        viewModel.environment.pasteService.paste(item, into: target) { [weak self] in
+            self?.panelController?.hide()
         }
+    }
+
+    @objc private func saveOnly() {
         guard commit() else { return }
-        if let item = item {
-            viewModel.environment.pasteService.copy(item)
-        } else {
-            viewModel.environment.pasteService.copyRawText(currentText)
-        }
-        close()
+        viewModel.statusMessage = "已保存修改"
+        close(restorePanelFocus: true)
     }
 
     @objc private func saveAndPaste() {
-        let target = viewModel.environment.targetApp
-        if isReadOnlyPreview, let item {
-            close()
-            viewModel.environment.pasteService.paste(item, into: target, prepareForInjection: {})
-            return
-        }
         guard commit() else { return }
-        close()
-        if let item = item {
-            viewModel.environment.pasteService.paste(item, into: target, prepareForInjection: {})
+        let target = viewModel.environment.targetApp
+        let savedItem = item
+        let fallbackText = currentText
+        close(restorePanelFocus: false)
+        if let savedItem {
+            viewModel.environment.pasteService.paste(savedItem, into: target) { [weak self] in
+                self?.panelController?.hide()
+            }
         } else {
-            viewModel.environment.pasteService.pasteRawText(currentText, into: target, prepareForInjection: {})
+            viewModel.environment.pasteService.pasteRawText(fallbackText, into: target) { [weak self] in
+                self?.panelController?.hide()
+            }
         }
     }
 
-    private var currentText: String { textView?.string ?? "" }
-
-    /// Persists edits; returns false (and keeps the window) when the text is empty.
+    /// Persists edits; returns false when trimmed text is empty.
+    @discardableResult
     private func commit() -> Bool {
         let text = currentText
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            NSSound.beep()
+            return false
+        }
         if let item {
             guard let saved = viewModel.updateText(id: item.id, text: text) else { return false }
             self.item = saved
         } else {
-            self.item = viewModel.createTextItem(text: text)
+            guard let created = viewModel.createTextItem(text: text) else { return false }
+            self.item = created
+            viewModel.selectedID = created.id
         }
-        return item != nil
+        loadedText = text
+        return true
     }
 
-    // MARK: - Window construction
+    // MARK: - Panel construction
 
-    private func buildWindow() -> NSWindow {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 380),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered, defer: false
+    private func ensurePanelBuilt() {
+        guard panel == nil else { return }
+
+        let p = AnchoredPopoverPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 248, height: 261),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
         )
-        window.isReleasedWhenClosed = false
+        p.isFloatingPanel = true
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 2)
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let title = NSTextField(labelWithString: "编辑内容")
-        title.font = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .large), weight: .semibold)
+        let bubble = PopoverBubbleView(cornerRadius: Self.cornerRadius, arrowHeight: Self.arrowHeight)
+        p.contentView = bubble
 
-        let scroll = NSScrollView()
+        let header = PopoverHeaderView()
+        let leading = PopoverHeaderView.makePillButton(title: "取消", target: self, action: #selector(cancelTapped))
+        let middle = PopoverHeaderView.makePillButton(title: "编辑", target: self, action: #selector(switchToEdit))
+        let primary = PopoverHeaderView.makePillButton(title: "粘贴", target: self, action: #selector(pasteCurrent), prominent: true)
+        let expand = PopoverHeaderView.makeIconButton(
+            symbolName: "arrow.up.left.and.arrow.down.right",
+            target: self,
+            action: #selector(toggleExpanded)
+        )
+        header.setControls([leading, middle, primary, expand])
+        bubble.containerView.addSubview(header)
+
+        let swatch = NSView()
+        swatch.wantsLayer = true
+        swatch.layer?.cornerRadius = 8
+        swatch.layer?.cornerCurve = .continuous
+        swatch.layer?.borderWidth = 0.5
+        swatch.layer?.borderColor = NSColor.separatorColor.cgColor
+        swatch.isHidden = true
+        bubble.containerView.addSubview(swatch)
+
+        let scroll = NSTextView.scrollableTextView()
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder
-        let text = NSTextView()
-        text.isRichText = false
-        text.allowsUndo = true
-        text.font = NSFont.systemFont(ofSize: 14)
-        text.isAutomaticQuoteSubstitutionEnabled = false
-        text.isAutomaticDashSubstitutionEnabled = false
-        text.isAutomaticTextReplacementEnabled = false
-        text.textContainerInset = NSSize(width: 8, height: 8)
-        scroll.documentView = text
-        let editBox = NSBox()
-        editBox.boxType = .custom
-        editBox.borderWidth = 0
-        editBox.contentView = scroll
-        editBox.contentViewMargins = .zero
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+
+        let editor = EditorTextView(frame: NSRect(x: 0, y: 0, width: 236, height: 180))
+        editor.isRichText = false
+        editor.importsGraphics = false
+        editor.allowsUndo = true
+        editor.drawsBackground = false
+        editor.textColor = .labelColor
+        editor.insertionPointColor = .controlAccentColor
+        editor.isVerticallyResizable = true
+        editor.isHorizontallyResizable = false
+        editor.autoresizingMask = [.width]
+        editor.textContainerInset = NSSize(width: 6, height: 6)
+        editor.textContainer?.widthTracksTextView = true
+        editor.textContainer?.lineFragmentPadding = 4
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.delegate = self
+        editor.onCancel = { [weak self] in self?.close(restorePanelFocus: true) }
+        editor.onSave = { [weak self] in self?.saveOnly() }
+        editor.onSaveAndPaste = { [weak self] in self?.saveAndPaste() }
+        scroll.documentView = editor
+        bubble.containerView.addSubview(scroll)
 
         let image = NSImageView()
         image.imageScaling = .scaleProportionallyUpOrDown
+        image.imageAlignment = .alignCenter
+        image.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        image.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        image.setContentHuggingPriority(.init(1), for: .horizontal)
+        image.setContentHuggingPriority(.init(1), for: .vertical)
         image.isHidden = true
+        bubble.containerView.addSubview(image)
 
-        let reveal = button("在访达中显示", action: #selector(revealFiles), key: "")
-        reveal.isHidden = true
-        let cancelBtn = button("取消", action: #selector(cancel), key: "\u{1b}")
-        let copyBtn = button("保存并复制", action: #selector(saveAndCopy), key: "\r")
-        let pasteBtn = button("保存并粘贴", action: #selector(saveAndPaste), key: "p")
+        let footer = NSTextField(labelWithString: "")
+        footer.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        footer.textColor = .secondaryLabelColor
+        footer.lineBreakMode = .byTruncatingTail
+        bubble.containerView.addSubview(footer)
 
-        let buttons = NSStackView(views: [reveal, cancelBtn, copyBtn, pasteBtn])
-        buttons.orientation = .horizontal
-        buttons.spacing = 10
-        buttons.alignment = .right
-        buttons.distribution = .fillEqually
+        let hint = NSTextField(labelWithString: "")
+        hint.font = NSFont.systemFont(ofSize: 10)
+        hint.textColor = .tertiaryLabelColor
+        hint.alignment = .right
+        hint.lineBreakMode = .byTruncatingTail
+        bubble.containerView.addSubview(hint)
 
-        let stack = NSStackView(views: [title, editBox, image, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.setCustomSpacing(0, after: editBox)
-        window.contentView?.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor, constant: -16),
-            editBox.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            buttons.widthAnchor.constraint(equalTo: stack.widthAnchor),
-        ])
-
-        titleLabel = title
-        textView = text
+        panel = p
+        bubbleView = bubble
+        headerBar = header
+        swatchView = swatch
+        scrollView = scroll
+        textView = editor
         imageView = image
-        self.editBox = editBox
-        cancelButton = cancelBtn
-        copyButton = copyBtn
-        pasteButton = pasteBtn
-        revealButton = reveal
-        return window
+        footerLabel = footer
+        hintLabel = hint
+        actionLeadingButton = leading
+        actionMiddleButton = middle
+        actionPrimaryButton = primary
+        expandButton = expand
+    }
+}
+
+// MARK: - Supporting AppKit Views
+
+private final class AnchoredPopoverPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+/// Custom `NSTextView` supporting menu-less `LSUIElement` editing commands (`⌘A/C/V/X/Z`),
+/// `⌘↵` save, `⌥⌘↵` save-and-paste, `Esc` dismiss, click-to-edit from preview,
+/// and Space key-repeat suppression right after focus.
+private final class EditorTextView: NSTextView {
+    var onCancel: (() -> Void)?
+    var onSave: (() -> Void)?
+    var onSaveAndPaste: (() -> Void)?
+    var onClickInPreview: (() -> Void)?
+    private var focusedTimestamp: CFTimeInterval = 0
+
+    func markFocusedNow() {
+        focusedTimestamp = CACurrentMediaTime()
     }
 
-    private func button(_ title: String, action: Selector, key: String) -> NSButton {
-        let button = NSButton(title: title, target: self, action: action)
-        button.bezelStyle = .rounded
-        button.keyEquivalent = key
+    override func mouseDown(with event: NSEvent) {
+        if !isEditable, let onClickInPreview {
+            onClickInPreview()
+            super.mouseDown(with: event)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Drop held-Space repeat events that spill over right as the editor opens.
+        if event.isARepeat, event.keyCode == UInt16(kVK_Space),
+           CACurrentMediaTime() - focusedTimestamp < 0.45 {
+            return
+        }
+        if event.keyCode == UInt16(kVK_Escape), !hasMarkedText() {
+            onCancel?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        guard !hasMarkedText() else { return }
+        onCancel?()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+
+        // ⌘↵ saves; ⌥⌘↵ or ⇧⌘↵ saves and pastes immediately.
+        if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+            if flags == .command {
+                onSave?()
+                return true
+            }
+            if flags == [.command, .option] || flags == [.command, .shift] {
+                onSaveAndPaste?()
+                return true
+            }
+        }
+
+        // Accessory apps without an Edit menu in `NSApp.mainMenu` need explicit responder routing.
+        if flags == .command {
+            switch Int(event.keyCode) {
+            case kVK_ANSI_A: selectAll(nil); return true
+            case kVK_ANSI_C: copy(nil); return true
+            case kVK_ANSI_V where isEditable: pasteAsPlainText(nil); return true
+            case kVK_ANSI_X where isEditable: cut(nil); return true
+            case kVK_ANSI_Z where isEditable: undoManager?.undo(); return true
+            default: break
+            }
+        } else if flags == [.command, .shift], Int(event.keyCode) == kVK_ANSI_Z, isEditable {
+            undoManager?.redo()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+/// Colored header bar matching `ItemCardView`'s card top bar, holding compact action pills.
+private final class PopoverHeaderView: NSView {
+    let titleLabel: NSTextField
+    private var controls: [NSButton] = []
+    var backgroundColor: NSColor = .controlAccentColor {
+        didSet {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.backgroundColor = backgroundColor.cgColor
+            CATransaction.commit()
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        titleLabel = NSTextField(labelWithString: "")
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .white
+        titleLabel.lineBreakMode = .byTruncatingTail
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = backgroundColor.cgColor
+        addSubview(titleLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func setControls(_ views: [NSButton]) {
+        controls.forEach { $0.removeFromSuperview() }
+        controls = views
+        views.forEach(addSubview)
+    }
+
+    func layoutControls() {
+        var rightX = bounds.width - 8
+        for control in controls.reversed() where !control.isHidden {
+            let width: CGFloat
+            if control.image != nil {
+                width = 22
+            } else {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: control.font ?? NSFont.systemFont(ofSize: 11, weight: .medium),
+                ]
+                let textWidth = (control.title as NSString).size(withAttributes: attrs).width.rounded(.up)
+                width = max(36, textWidth + 14)
+            }
+            let height: CGFloat = 22
+            rightX -= width
+            control.frame = NSRect(x: rightX, y: (bounds.height - height) / 2, width: width, height: height)
+            rightX -= 5
+        }
+        let titleWidth = max(40, rightX - 10)
+        titleLabel.frame = NSRect(x: 10, y: (bounds.height - 17) / 2, width: titleWidth, height: 17)
+    }
+
+    static func makePillButton(title: String, target: AnyObject, action: Selector, prominent: Bool = false) -> NSButton {
+        let button = PillButton(title: title, target: target, action: action)
+        button.isProminent = prominent
         return button
+    }
+
+    static func makeIconButton(symbolName: String, target: AnyObject, action: Selector) -> NSButton {
+        let button = PillButton(title: "", target: target, action: action)
+        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        button.imagePosition = .imageOnly
+        return button
+    }
+}
+
+private final class PillButton: NSButton {
+    var isProminent = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        contentTintColor = .white
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let alpha: CGFloat = isHighlighted ? 0.36 : (isProminent ? 0.26 : 0.16)
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6)
+        NSColor.white.withAlphaComponent(alpha).setFill()
+        path.fill()
+
+        if let image {
+            let side: CGFloat = 11
+            let rect = NSRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
+            var config = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            config = config.applying(.init(hierarchicalColor: .white))
+            image.withSymbolConfiguration(config)?.draw(in: rect)
+            return
+        }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white,
+        ]
+        let size = (title as NSString).size(withAttributes: attrs)
+        let point = NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2 - 0.5)
+        (title as NSString).draw(at: point, withAttributes: attrs)
+    }
+}
+
+/// Draws the card body background + downward popover arrow pointing at the selected card,
+/// while clipping inner subviews cleanly to the rounded card rectangle.
+private final class PopoverBubbleView: NSView {
+    let containerView = NSView()
+    let cornerRadius: CGFloat
+    let arrowHeight: CGFloat
+    var arrowX: CGFloat = 124 {
+        didSet { needsDisplay = true }
+    }
+
+    init(cornerRadius: CGFloat, arrowHeight: CGFloat) {
+        self.cornerRadius = cornerRadius
+        self.arrowHeight = arrowHeight
+        super.init(frame: .zero)
+        wantsLayer = true
+        containerView.wantsLayer = true
+        containerView.layer?.cornerRadius = cornerRadius
+        containerView.layer?.cornerCurve = .continuous
+        containerView.layer?.masksToBounds = true
+        addSubview(containerView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let fill: NSColor = dark
+            ? NSColor(srgbRed: 0.16, green: 0.165, blue: 0.185, alpha: 0.98)
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.98)
+        let stroke: NSColor = dark
+            ? NSColor.white.withAlphaComponent(0.20)
+            : NSColor.black.withAlphaComponent(0.12)
+
+        let cardRect = NSRect(
+            x: 0.5,
+            y: arrowHeight,
+            width: max(20, bounds.width - 1),
+            height: max(20, bounds.height - arrowHeight - 0.5)
+        )
+        let path = bubblePath(cardRect: cardRect)
+        fill.setFill()
+        path.fill()
+        stroke.setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+
+    private func bubblePath(cardRect: NSRect) -> NSBezierPath {
+        let r = cornerRadius
+        let halfArrow: CGFloat = 8.5
+        let cx = min(max(arrowX, cardRect.minX + r + halfArrow + 2), cardRect.maxX - r - halfArrow - 2)
+
+        let path = NSBezierPath()
+        // Start on bottom edge to the left of the arrow
+        path.move(to: NSPoint(x: cardRect.minX + r, y: cardRect.minY))
+        path.line(to: NSPoint(x: cx - halfArrow, y: cardRect.minY))
+        path.line(to: NSPoint(x: cx, y: 0.5))
+        path.line(to: NSPoint(x: cx + halfArrow, y: cardRect.minY))
+        path.line(to: NSPoint(x: cardRect.maxX - r, y: cardRect.minY))
+        // Bottom-right corner
+        path.appendArc(
+            withCenter: NSPoint(x: cardRect.maxX - r, y: cardRect.minY + r),
+            radius: r, startAngle: 270, endAngle: 360
+        )
+        // Right edge & top-right corner
+        path.line(to: NSPoint(x: cardRect.maxX, y: cardRect.maxY - r))
+        path.appendArc(
+            withCenter: NSPoint(x: cardRect.maxX - r, y: cardRect.maxY - r),
+            radius: r, startAngle: 0, endAngle: 90
+        )
+        // Top edge & top-left corner
+        path.line(to: NSPoint(x: cardRect.minX + r, y: cardRect.maxY))
+        path.appendArc(
+            withCenter: NSPoint(x: cardRect.minX + r, y: cardRect.maxY - r),
+            radius: r, startAngle: 90, endAngle: 180
+        )
+        // Left edge & bottom-left corner
+        path.line(to: NSPoint(x: cardRect.minX, y: cardRect.minY + r))
+        path.appendArc(
+            withCenter: NSPoint(x: cardRect.minX + r, y: cardRect.minY + r),
+            radius: r, startAngle: 180, endAngle: 270
+        )
+        path.close()
+        return path
     }
 }
