@@ -18,6 +18,10 @@ extension ClipStore {
                 request.predicate = NSPredicate(format: "createdAt <= %@", cutoff as NSDate)
                 return candidates()
             }
+            // Pinned items are exempt from retention; exclude them before counting and
+            // taking fetchLimit so old pins never consume eviction slots.
+            let unpinned = NSPredicate(format: "collectionItems.@count == 0")
+            request.predicate = unpinned
             let count = (try? background.count(for: request)) ?? 0
             var result = Set<UUID>()
             if count > maxItems {
@@ -29,7 +33,10 @@ extension ClipStore {
             if let olderThan {
                 request.fetchLimit = 0
                 request.sortDescriptors = nil
-                request.predicate = NSPredicate(format: "lastUsedAt < %@", olderThan as NSDate)
+                request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                    unpinned,
+                    NSPredicate(format: "lastUsedAt < %@", olderThan as NSDate),
+                ])
                 result.formUnion(candidates())
             }
             return Array(result)

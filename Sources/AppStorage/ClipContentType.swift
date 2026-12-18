@@ -75,6 +75,7 @@ public struct ClipItemDTO: Identifiable, Hashable, Sendable {
     public let previewText: String
     /// Full text; for file items this is the file system path(s), one per line.
     public let plainText: String?
+    public let characterCount: Int?
     public let createdAt: Date
     public let lastUsedAt: Date
     public let useCount: Int
@@ -82,19 +83,23 @@ public struct ClipItemDTO: Identifiable, Hashable, Sendable {
     public let sourceAppName: String?
     public let payloadPath: String?
     public let payloadUTI: String?
+    public let payloadByteSize: Int64?
 
     public init(
         id: UUID, contentHash: String, type: ClipContentType, previewText: String,
         plainText: String? = nil,
+        characterCount: Int? = nil,
         createdAt: Date, lastUsedAt: Date, useCount: Int,
         sourceBundleID: String?, sourceAppName: String?,
-        payloadPath: String?, payloadUTI: String?
+        payloadPath: String?, payloadUTI: String?,
+        payloadByteSize: Int64? = nil
     ) {
         self.id = id
         self.contentHash = contentHash
         self.type = type
         self.previewText = previewText
         self.plainText = plainText
+        self.characterCount = characterCount
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt
         self.useCount = useCount
@@ -102,6 +107,7 @@ public struct ClipItemDTO: Identifiable, Hashable, Sendable {
         self.sourceAppName = sourceAppName
         self.payloadPath = payloadPath
         self.payloadUTI = payloadUTI
+        self.payloadByteSize = payloadByteSize
     }
 }
 

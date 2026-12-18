@@ -54,10 +54,12 @@ public final class ClipStore {
         let digest: String
         let file: URL?
         let size: Int
+        let characterCount: Int?
         var hash: String { "\(item.type.rawValue):\(digest)" }
 
         init(_ item: NewItem, payloads: PayloadStore) throws {
             self.item = item
+            self.characterCount = item.plainText?.count
             let data = item.payload ?? Data((item.plainText ?? item.previewText).utf8)
             size = data.count
             if item.payload != nil || size > ClipStore.inlineTextLimit {
@@ -155,6 +157,7 @@ public final class ClipStore {
         }
         item.setValue(new.type.rawValue, forKey: "type")
         item.setValue(new.previewText, forKey: "previewText")
+        item.setValue(prepared.characterCount.map { Int64($0) }, forKey: "characterCount")
         let inline = new.plainText.flatMap { $0.utf8.count <= Self.inlineTextLimit ? $0 : nil }
         item.setValue(inline, forKey: "plainText")
         if let file = prepared.file {
@@ -373,11 +376,24 @@ public final class ClipStore {
     }
 
     public func pinnedItemIDs() -> Set<UUID> {
+        Set(collectionMembership().keys)
+    }
+
+    /// Maps each pinned item ID to the set of collection IDs it belongs to,
+    /// prefetching relationships in one query to avoid N+1 faults.
+    public func collectionMembership() -> [UUID: Set<UUID>] {
         let request = NSFetchRequest<NSManagedObject>(entityName: "CollectionItem")
+        request.relationshipKeyPathsForPrefetching = ["item", "collection"]
         let joins = (try? context.fetch(request)) ?? []
-        return Set(joins.compactMap { join in
-            (join.value(forKey: "item") as? NSManagedObject)?.value(forKey: "id") as? UUID
-        })
+        var membership: [UUID: Set<UUID>] = [:]
+        for join in joins {
+            guard let itemID = (join.value(forKey: "item") as? NSManagedObject)?.value(forKey: "id") as? UUID,
+                  let collectionID = (join.value(forKey: "collection") as? NSManagedObject)?.value(forKey: "id") as? UUID else {
+                continue
+            }
+            membership[itemID, default: []].insert(collectionID)
+        }
+        return membership
     }
 
     // MARK: - Reindex

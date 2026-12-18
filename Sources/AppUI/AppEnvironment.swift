@@ -24,6 +24,7 @@ public final class AppEnvironment {
         pasteService = PasteService(store: store, monitor: monitor)
         stack = StackEngine(persistURL: store.stack.payloads.directory.deletingLastPathComponent().appendingPathComponent("stack.json"))
         stack.restore { store.item(id: $0) }
+        pasteService.observeStack(stack)
         recording = RecordingState(monitor: monitor)
         retention = RetentionScheduler(store: store, monitor: monitor, stack: stack)
         collections = CollectionsController(store: store)

@@ -19,6 +19,12 @@ public final class HotkeyManager: @unchecked Sendable {
             modifiers: UInt32(cmdKey | shiftKey)
         )
 
+        /// ⌃⇧V (active only while the paste queue is non-empty)
+        public static let stackDefault = Hotkey(
+            keyCode: UInt32(kVK_ANSI_V),
+            modifiers: UInt32(controlKey | shiftKey)
+        )
+
         /// A usable global hotkey needs ⌘ or ⌃ so it does not swallow ordinary typing.
         public var isValid: Bool {
             modifiers & UInt32(cmdKey | controlKey) != 0
@@ -48,36 +54,80 @@ public final class HotkeyManager: @unchecked Sendable {
     }
 
     private var hotKeyRef: EventHotKeyRef?
+    private var stackHotKeyRef: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private var handler: (() -> Void)?
+    private var stackHandler: (() -> Void)?
+    private var mainHotkey: Hotkey?
 
     public init() {}
 
     public func register(hotkey: Hotkey = Hotkey.load(), action: @escaping () -> Void) {
-        unregister()
+        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
+        hotKeyRef = nil
+        mainHotkey = hotkey
         handler = action
-
-        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                      eventKind: UInt32(kEventHotKeyPressed))
-        let userInfo = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, userInfo -> OSStatus in
-            guard let userInfo else { return noErr }
-            let manager = Unmanaged<HotkeyManager>.fromOpaque(userInfo).takeUnretainedValue()
-            DispatchQueue.main.async { manager.handler?() }
-            return noErr
-        }, 1, &eventType, userInfo, &eventHandler)
+        installHandlerIfNeeded()
 
         let hotKeyID = EventHotKeyID(signature: 0x436C7044 /* 'ClpD' */, id: 1)
         RegisterEventHotKey(hotkey.keyCode, hotkey.modifiers, hotKeyID,
                             GetApplicationEventTarget(), 0, &hotKeyRef)
+        // Avoid colliding if the user bound the main panel shortcut to ⌃⇧V.
+        if hotkey == .stackDefault, let stackHotKeyRef {
+            UnregisterEventHotKey(stackHotKeyRef)
+            self.stackHotKeyRef = nil
+        }
+    }
+
+    /// Dynamically enables or disables the paste-queue shortcut so ⌃⇧V is never
+    /// intercepted when the queue is empty.
+    public func setStackAction(_ action: (() -> Void)?, hotkey: Hotkey = .stackDefault) {
+        if let stackHotKeyRef { UnregisterEventHotKey(stackHotKeyRef) }
+        stackHotKeyRef = nil
+        stackHandler = action
+        guard action != nil, hotkey != mainHotkey else { return }
+        installHandlerIfNeeded()
+        let hotKeyID = EventHotKeyID(signature: 0x436C7044 /* 'ClpD' */, id: 2)
+        RegisterEventHotKey(hotkey.keyCode, hotkey.modifiers, hotKeyID,
+                            GetApplicationEventTarget(), 0, &stackHotKeyRef)
+    }
+
+    private func installHandlerIfNeeded() {
+        guard eventHandler == nil else { return }
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        let userInfo = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, userInfo -> OSStatus in
+            guard let event, let userInfo else { return noErr }
+            var hotKeyID = EventHotKeyID()
+            let status = GetEventParameter(
+                event,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hotKeyID
+            )
+            guard status == noErr else { return noErr }
+            let manager = Unmanaged<HotkeyManager>.fromOpaque(userInfo).takeUnretainedValue()
+            let id = hotKeyID.id
+            DispatchQueue.main.async {
+                if id == 2 { manager.stackHandler?() } else { manager.handler?() }
+            }
+            return noErr
+        }, 1, &eventType, userInfo, &eventHandler)
     }
 
     public func unregister() {
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         hotKeyRef = nil
+        if let stackHotKeyRef { UnregisterEventHotKey(stackHotKeyRef) }
+        stackHotKeyRef = nil
         if let eventHandler { RemoveEventHandler(eventHandler) }
         eventHandler = nil
         handler = nil
+        stackHandler = nil
     }
 
     deinit { unregister() }
@@ -86,12 +136,25 @@ public final class HotkeyManager: @unchecked Sendable {
 /// Human-readable hotkey labels.
 public enum HotkeyLabel {
     private static let keyNames: [UInt32: String] = [
-        0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X", 8: "C", 9: "V", 10: "B",
-        11: "Q", 12: "W", 13: "E", 14: "R", 15: "Y", 16: "T", 17: "1", 18: "2", 19: "3", 20: "4",
-        21: "6", 22: "5", 23: "9", 24: "7", 25: "-", 26: "8", 27: "=", 28: "]", 29: "O", 30: "U",
-        31: "[", 32: "I", 33: "P", 36: "Return", 48: "Tab", 49: "Space", 51: "Delete",
-        96: "F5", 97: "F6", 98: "F7", 99: "F3", 100: "F8", 101: "F9", 109: "F10", 103: "F11",
-        111: "F12", 105: "F13", 107: "F14", 113: "F15", 106: "F16", 64: "F17", 79: "F18", 80: "F19",
+        UInt32(kVK_ANSI_A): "A", UInt32(kVK_ANSI_S): "S", UInt32(kVK_ANSI_D): "D", UInt32(kVK_ANSI_F): "F",
+        UInt32(kVK_ANSI_H): "H", UInt32(kVK_ANSI_G): "G", UInt32(kVK_ANSI_Z): "Z", UInt32(kVK_ANSI_X): "X",
+        UInt32(kVK_ANSI_C): "C", UInt32(kVK_ANSI_V): "V", UInt32(kVK_ANSI_B): "B", UInt32(kVK_ANSI_Q): "Q",
+        UInt32(kVK_ANSI_W): "W", UInt32(kVK_ANSI_E): "E", UInt32(kVK_ANSI_R): "R", UInt32(kVK_ANSI_Y): "Y",
+        UInt32(kVK_ANSI_T): "T", UInt32(kVK_ANSI_1): "1", UInt32(kVK_ANSI_2): "2", UInt32(kVK_ANSI_3): "3",
+        UInt32(kVK_ANSI_4): "4", UInt32(kVK_ANSI_6): "6", UInt32(kVK_ANSI_5): "5", UInt32(kVK_ANSI_Equal): "=",
+        UInt32(kVK_ANSI_9): "9", UInt32(kVK_ANSI_7): "7", UInt32(kVK_ANSI_Minus): "-", UInt32(kVK_ANSI_8): "8",
+        UInt32(kVK_ANSI_0): "0", UInt32(kVK_ANSI_RightBracket): "]", UInt32(kVK_ANSI_O): "O", UInt32(kVK_ANSI_U): "U",
+        UInt32(kVK_ANSI_LeftBracket): "[", UInt32(kVK_ANSI_I): "I", UInt32(kVK_ANSI_P): "P", UInt32(kVK_ANSI_L): "L",
+        UInt32(kVK_ANSI_J): "J", UInt32(kVK_ANSI_Quote): "'", UInt32(kVK_ANSI_K): "K", UInt32(kVK_ANSI_Semicolon): ";",
+        UInt32(kVK_ANSI_Backslash): "\\", UInt32(kVK_ANSI_Comma): ",", UInt32(kVK_ANSI_Slash): "/",
+        UInt32(kVK_ANSI_N): "N", UInt32(kVK_ANSI_M): "M", UInt32(kVK_ANSI_Period): ".", UInt32(kVK_ANSI_Grave): "`",
+        UInt32(kVK_Return): "Return", UInt32(kVK_Tab): "Tab", UInt32(kVK_Space): "Space", UInt32(kVK_Delete): "Delete",
+        UInt32(kVK_ForwardDelete): "ForwardDelete",
+        UInt32(kVK_F1): "F1", UInt32(kVK_F2): "F2", UInt32(kVK_F3): "F3", UInt32(kVK_F4): "F4",
+        UInt32(kVK_F5): "F5", UInt32(kVK_F6): "F6", UInt32(kVK_F7): "F7", UInt32(kVK_F8): "F8",
+        UInt32(kVK_F9): "F9", UInt32(kVK_F10): "F10", UInt32(kVK_F11): "F11", UInt32(kVK_F12): "F12",
+        UInt32(kVK_F13): "F13", UInt32(kVK_F14): "F14", UInt32(kVK_F15): "F15", UInt32(kVK_F16): "F16",
+        UInt32(kVK_F17): "F17", UInt32(kVK_F18): "F18", UInt32(kVK_F19): "F19", UInt32(kVK_F20): "F20",
     ]
 
     public static func string(keyCode: UInt32, modifiers: UInt32) -> String {

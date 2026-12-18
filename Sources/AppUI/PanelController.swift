@@ -1,5 +1,6 @@
 import AppCore
 import AppKit
+import Carbon
 import Combine
 import SwiftUI
 
@@ -12,8 +13,11 @@ public final class PanelController: NSObject, NSWindowDelegate {
     let layout = PanelLayout()
     private let panel: NSPanel
     private let viewModel: HistoryViewModel
-    private var eventMonitor: Any?
+    private nonisolated(unsafe) var eventMonitor: Any?
+    private nonisolated(unsafe) var outsideClickMonitor: Any?
+    private nonisolated(unsafe) var appSwitchObserver: NSObjectProtocol?
     private var appearanceSubscription: AnyCancellable?
+    private var isPresentingModal = false
 
     weak var searchField: NSSearchField?
     private var searchEditing: Bool { searchField?.currentEditor() != nil }
@@ -54,6 +58,26 @@ public final class PanelController: NSObject, NSWindowDelegate {
         appearanceSubscription = viewModel.environment.preferences.$panelAppearance.sink { [weak root] appearance in
             root?.setBackground(appearance)
         }
+        viewModel.modalPresentationHandler = { [weak self] work in
+            guard let self else { work(); return }
+            let wasVisible = self.panel.isVisible
+            self.isPresentingModal = true
+            defer {
+                self.isPresentingModal = false
+                if wasVisible {
+                    self.panel.makeKeyAndOrderFront(nil)
+                }
+            }
+            work()
+        }
+    }
+
+    deinit {
+        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        if let appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appSwitchObserver)
+        }
     }
 
     /// Development aid (benchmark, previews): the never-shown panel carries its
@@ -68,7 +92,11 @@ public final class PanelController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
-        viewModel.environment.targetApp = NSWorkspace.shared.frontmostApplication
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.bundleIdentifier != Bundle.main.bundleIdentifier {
+            viewModel.environment.targetApp = frontmost
+        }
+        viewModel.isPanelVisible = true
         positionPanel()
         viewModel.refresh()
         animationToken += 1
@@ -79,8 +107,9 @@ public final class PanelController: NSObject, NSWindowDelegate {
         if animate {
             panel.setFrame(frame.offsetBy(dx: 0, dy: -frame.height), display: false)
         }
+        // Keep the panel truly non-activating so the frontmost app retains active state
+        // and its multi-window Z-order stays untouched.
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         installEventMonitorIfNeeded()
         // The first arrow press should move the selection, not the search caret.
         leaveSearch()
@@ -101,12 +130,20 @@ public final class PanelController: NSObject, NSWindowDelegate {
 
     public func hide() {
         guard panel.isVisible else { return }
+        viewModel.isPanelVisible = false
         animationToken += 1
         let token = animationToken
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-            self.eventMonitor = nil
+        removeEventMonitors()
+
+        // Restore focus only if a modal dialog temporarily activated ClipDeck itself
+        // and no other ClipDeck window (Editor / Settings) is currently open.
+        let hasOtherVisibleWindows = NSApp.windows.contains { $0 !== panel && $0.isVisible }
+        if NSApp.isActive, !hasOtherVisibleWindows,
+           let target = viewModel.environment.targetApp,
+           !target.isTerminated, !target.isActive {
+            target.activate()
         }
+
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.orderOut(nil)
             return
@@ -156,7 +193,11 @@ public final class PanelController: NSObject, NSWindowDelegate {
     }
 
     private func positionPanel() {
-        let screen = NSScreen.main ?? NSScreen.screens.first
+        // Open on whichever display currently holds the pointer, falling back to main.
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
         // The whole screen, not `visibleFrame`: the visible frame stops above the
         // Dock, which left a strip of Dock showing under the panel.
         guard let full = screen?.frame else { return }
@@ -171,17 +212,58 @@ public final class PanelController: NSObject, NSWindowDelegate {
     // MARK: - Panel input
 
     private func installEventMonitorIfNeeded() {
-        guard eventMonitor == nil else { return }
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
-            guard let self else { return event }
-            // Local monitors are always delivered on the main thread.
-            return MainActor.assumeIsolated {
-                guard self.panel.isKeyWindow else { return event }
-                let handled = event.type == .scrollWheel
-                    ? self.layout.scrollMetrics.scrollWithGesture(event)
-                    : self.handleKey(event)
-                return handled ? nil : event
+        if eventMonitor == nil {
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
+                guard let self else { return event }
+                // Local monitors are always delivered on the main thread.
+                let consumed = MainActor.assumeIsolated {
+                    guard self.panel.isKeyWindow else { return false }
+                    return event.type == .scrollWheel
+                        ? self.layout.scrollMetrics.scrollWithGesture(event)
+                        : self.handleKey(event)
+                }
+                return consumed ? nil : event
             }
+        }
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.panel.isVisible, !self.isPresentingModal else { return }
+                    if !NSMouseInRect(NSEvent.mouseLocation, self.panel.frame, false) {
+                        self.hide()
+                    }
+                }
+            }
+        }
+        if appSwitchObserver == nil {
+            appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] notification in
+                let activated = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                MainActor.assumeIsolated {
+                    guard let self, self.panel.isVisible, !self.isPresentingModal else { return }
+                    if activated?.bundleIdentifier != Bundle.main.bundleIdentifier {
+                        self.hide()
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeEventMonitors() {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
+        if let appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appSwitchObserver)
+            self.appSwitchObserver = nil
         }
     }
 
@@ -228,6 +310,15 @@ public final class PanelController: NSObject, NSWindowDelegate {
             break
         }
 
+        // ⌘1…⌘9 (and ⌥⌘1…⌥⌘9 for plain text) paste the Nth visible card directly,
+        // even while typing in the search field.
+        if !hasShift,
+           plainModifiers == .command || plainModifiers == [.command, .option],
+           let quickIndex = Self.quickSelectIndex(for: event.keyCode) {
+            vm.pasteAtIndex(quickIndex, plainText: hasOption) { [weak self] in self?.hide() }
+            return true
+        }
+
         // While typing a query, text editing keys belong to the field (← →,
         // space, delete), except ⌘ shortcuts and leaving the field.
         if searchEditing {
@@ -271,6 +362,21 @@ public final class PanelController: NSObject, NSWindowDelegate {
         63, 96, 97, 98, 99, 100, 101, 103, 105, 106, 107, 109, 111, 113, 118, 120, 122,
     ]
 
+    private static func quickSelectIndex(for keyCode: UInt16) -> Int? {
+        switch Int(keyCode) {
+        case kVK_ANSI_1: return 0
+        case kVK_ANSI_2: return 1
+        case kVK_ANSI_3: return 2
+        case kVK_ANSI_4: return 3
+        case kVK_ANSI_5: return 4
+        case kVK_ANSI_6: return 5
+        case kVK_ANSI_7: return 6
+        case kVK_ANSI_8: return 7
+        case kVK_ANSI_9: return 8
+        default: return nil
+        }
+    }
+
     private func handleCommandKey(keyCode: UInt16, shift: Bool) -> Bool {
         let vm = viewModel
         switch keyCode {
@@ -288,6 +394,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        guard !isPresentingModal, NSApp.modalWindow == nil else { return }
         hide()
     }
 }

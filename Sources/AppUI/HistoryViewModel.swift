@@ -1,4 +1,5 @@
 import AppCore
+import AppKit
 import AppStorage
 import Combine
 import Foundation
@@ -25,6 +26,7 @@ public final class HistoryViewModel: ObservableObject {
     @Published public var sourceApps: [SourceAppDTO] = []
     @Published public var activeCollectionID: UUID? // nil = whole history
     @Published public var pinnedIDs: Set<UUID> = []
+    @Published public var pinnedByItem: [UUID: Set<UUID>] = [:]
     @Published public var typeFilter: ClipContentType?
     @Published public var sourceFilter: String?
     @Published public var sort: ClipSort = .recentlyUsed
@@ -39,6 +41,10 @@ public final class HistoryViewModel: ObservableObject {
     public var editHandler: ((ClipItemDTO?) -> Void)?
     /// Opens the settings window; wired by the app delegate.
     public var openSettingsHandler: (() -> Void)?
+    /// Wraps modal alerts so the non-activating panel does not auto-hide while an alert is open.
+    var modalPresentationHandler: (((() -> Void)) -> Void)?
+    /// True while the history panel is visible on screen.
+    public var isPanelVisible = false
 
     public let environment: AppEnvironment
     private var store: ClipStore { environment.store }
@@ -51,6 +57,10 @@ public final class HistoryViewModel: ObservableObject {
     public init(environment: AppEnvironment) {
         self.environment = environment
         environment.retention.onItemsRemoved = { [weak self] _ in self?.refresh() }
+        environment.monitor.onDidCapture = { [weak self] in
+            guard let self, self.isPanelVisible else { return }
+            self.refresh()
+        }
         collectionSubscription = environment.collections.didChange.sink { [weak self] selectedID in
             guard let self else { return }
             if let selectedID { self.activeCollectionID = selectedID }
@@ -73,9 +83,8 @@ public final class HistoryViewModel: ObservableObject {
         }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if let collectionID = activeCollectionID {
-            items = store.items(in: collectionID)
-                .filter { typeFilter == nil || $0.type == typeFilter }
-                .filter { trimmed.isEmpty || $0.previewText.localizedCaseInsensitiveContains(trimmed) }
+            items = store.queryCollection(collectionID, query: trimmed, type: typeFilter,
+                                          sourceBundleID: sourceFilter, sort: sort)
         } else if trimmed.isEmpty {
             items = store.recent(limit: 500, type: typeFilter, sourceBundleID: sourceFilter, sort: sort)
         } else {
@@ -93,7 +102,9 @@ public final class HistoryViewModel: ObservableObject {
     }
 
     private func updateSelection() {
-        pinnedIDs = store.pinnedItemIDs()
+        let membership = store.collectionMembership()
+        pinnedByItem = membership
+        pinnedIDs = Set(membership.keys)
         sourceApps = store.sourceApps()
         media.prune(keeping: Set(items.map(\.id)))
         media.loadSourceIcons(for: sourceApps.map(\.bundleID))
@@ -161,6 +172,14 @@ public final class HistoryViewModel: ObservableObject {
 
     // MARK: - Paste / copy
 
+    /// Pastes a card by its 0-based visible index (used by ⌘1…⌘9).
+    public func pasteAtIndex(_ index: Int, plainText: Bool = false, hidePanel: @escaping () -> Void) {
+        guard items.indices.contains(index) else { return }
+        selectedID = items[index].id
+        multiSelection = []
+        pasteSelected(plainText: plainText, hidePanel: hidePanel)
+    }
+
     /// - Parameter hidePanel: called before injection so the panel never swallows ⌘V.
     public func pasteSelected(plainText: Bool, hidePanel: @escaping () -> Void) {
         let targets = targets
@@ -210,11 +229,29 @@ public final class HistoryViewModel: ObservableObject {
         if copied { multiSelection = [] }
     }
 
-    // MARK: - Edit / create
+    // MARK: - Edit / create / quick actions
 
     public func editSelected() {
-        guard let item = selectedItem, item.type != .image, item.type != .fileURL else { return }
+        guard let item = selectedItem else { return }
         editHandler?(item)
+    }
+
+    public func openLink(_ item: ClipItemDTO) {
+        let raw = (item.plainText ?? item.previewText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    public func revealInFinder(_ item: ClipItemDTO) {
+        let text = store.fullText(for: item) ?? item.plainText ?? ""
+        let urls = text.split(separator: "\n")
+            .map { URL(fileURLWithPath: String($0)) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !urls.isEmpty else {
+            statusMessage = "原文件已不存在"
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     public func requestNewTextItem() {
@@ -254,15 +291,48 @@ public final class HistoryViewModel: ObservableObject {
 
     // MARK: - Collections
 
-    public func togglePinSelected() {
-        guard let item = selectedItem else { return }
-        let collection = collections.first { $0.id == activeCollectionID } ?? collections.first
-        if let collection, pinnedIDs.contains(item.id) {
+    public func isPinned(_ item: ClipItemDTO, in collection: CollectionDTO) -> Bool {
+        pinnedByItem[item.id]?.contains(collection.id) == true
+    }
+
+    public func togglePin(_ item: ClipItemDTO, in collection: CollectionDTO) {
+        if isPinned(item, in: collection) {
             environment.collections.unpin(itemID: item.id, from: collection.id)
+            statusMessage = "已从「\(collection.name)」移除"
+        } else {
+            _ = environment.collections.pin(itemID: item.id, to: collection)
+            statusMessage = "已收藏到「\(collection.name)」"
+        }
+    }
+
+    public func togglePinSelected() {
+        let targets = targets
+        guard !targets.isEmpty else { return }
+        if let activeID = activeCollectionID,
+           let active = collections.first(where: { $0.id == activeID }) {
+            for item in targets {
+                environment.collections.unpin(itemID: item.id, from: active.id)
+            }
+            statusMessage = "已从「\(active.name)」移除"
+            return
+        }
+
+        let allPinned = targets.allSatisfy { !(pinnedByItem[$0.id] ?? []).isEmpty }
+        if allPinned {
+            for item in targets {
+                for collectionID in pinnedByItem[item.id] ?? [] {
+                    environment.collections.unpin(itemID: item.id, from: collectionID)
+                }
+            }
             statusMessage = "已取消收藏"
         } else {
-            let target = environment.collections.pin(itemID: item.id, to: collection)
-            statusMessage = "已收藏到「\(target.name)」"
+            var destination = collections.first
+            for item in targets {
+                destination = environment.collections.pin(itemID: item.id, to: destination)
+            }
+            if let destination {
+                statusMessage = "已收藏到「\(destination.name)」"
+            }
         }
     }
 
@@ -288,15 +358,29 @@ public final class HistoryViewModel: ObservableObject {
     public func addSelectedToStack() {
         let additions = targets
         guard !additions.isEmpty else { return }
+        let previousHead = stack.next?.id
         stack.add(additions)
+        if stack.next?.id != previousHead {
+            pasteService.syncStackHead(stack)
+        }
         statusMessage = additions.count == 1
-            ? "已加入粘贴队列（共 \(stack.items.count) 项）"
-            : "已加入 \(additions.count) 项到粘贴队列（共 \(stack.items.count) 项）"
+            ? "已加入粘贴队列（共 \(stack.items.count) 项，可直接 ⌘V 粘贴）"
+            : "已加入 \(additions.count) 项到粘贴队列（共 \(stack.items.count) 项，可直接 ⌘V 粘贴）"
         multiSelection = []
     }
 
     public func clearStack() { stack.clear() }
-    public func reverseStack() { stack.reverse() }
+
+    public func reverseStack() {
+        stack.reverse()
+        pasteService.syncStackHead(stack)
+    }
+
+    public func pasteNextInStack(hidePanel: @escaping () -> Void) {
+        guard pasteService.pasteNextFromStack(stack, into: environment.targetApp,
+                                              prepareForInjection: hidePanel) else { return }
+        refresh()
+    }
 
     // MARK: - Deletion / maintenance
 

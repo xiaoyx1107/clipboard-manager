@@ -1,6 +1,7 @@
 import AppKit
 import AppStorage
 import Foundation
+import ImageIO
 
 /// Polls NSPasteboard.changeCount (macOS has no change-notification API),
 /// classifies content, applies exclusion rules and records into ClipStore.
@@ -15,7 +16,10 @@ public final class ClipboardMonitor {
     private var exclusionRules: ExclusionRules
 
     private var captureTask: Task<Void, Never>?
+    private nonisolated(unsafe) var defaultsObserver: NSObjectProtocol?
     public var onRecord: (() -> Void)?
+    /// Secondary observer for UI layers so `RetentionScheduler` and `HistoryViewModel` do not overwrite each other.
+    public var onDidCapture: (() -> Void)?
 
     /// When paused, pasteboard changes are consumed but not recorded.
     public var isPaused = UserDefaults.standard.bool(forKey: "recordingPaused")
@@ -29,6 +33,17 @@ public final class ClipboardMonitor {
         self.store = store
         lastChangeCount = pasteboard.changeCount
         exclusionRules = ExclusionRules.loadFromDefaults()
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.exclusionRules = ExclusionRules.loadFromDefaults()
+            }
+        }
+    }
+
+    deinit {
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
     }
 
     public func start() {
@@ -36,6 +51,7 @@ public final class ClipboardMonitor {
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        timer.tolerance = min(0.08, interval * 0.25)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -57,7 +73,6 @@ public final class ClipboardMonitor {
 
         guard !isPaused else { return }
 
-        exclusionRules = ExclusionRules.loadFromDefaults()
         let frontmost = NSWorkspace.shared.frontmostApplication
         let bundleID = frontmost?.bundleIdentifier
         guard exclusionRules.shouldRecord(pasteboard: pasteboard, sourceBundleID: bundleID) else { return }
@@ -78,6 +93,7 @@ public final class ClipboardMonitor {
                 let item = try await Task.detached { try Self.normalize(snapshot) }.value
                 try await self.store.recordCapture(item)
                 self.onRecord?()
+                self.onDidCapture?()
             } catch {
                 NSLog("ClipDeck could not save clipboard item: %@", error.localizedDescription)
             }
@@ -155,7 +171,9 @@ public final class ClipboardMonitor {
             data = png
         }
         var preview = "图片"
-        if let image = NSImage(data: data) {
+        if let (width, height) = pixelDimensions(of: data) {
+            preview = "图片 \(width) × \(height)"
+        } else if let image = NSImage(data: data) {
             preview = String(format: "图片 %.0f × %.0f", image.size.width, image.size.height)
         }
         return ClipStore.NewItem(
@@ -165,5 +183,19 @@ public final class ClipboardMonitor {
             payload: data, payloadExtension: "png", uti: "public.png",
             sourceBundleID: item.sourceBundleID, sourceAppName: item.sourceAppName
         )
+    }
+
+    private nonisolated static func pixelDimensions(of data: Data) -> (Int, Int)? {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = props[kCGImagePropertyPixelWidth] as? Int,
+           let height = props[kCGImagePropertyPixelHeight] as? Int,
+           width > 0, height > 0 {
+            return (width, height)
+        }
+        if let rep = NSBitmapImageRep(data: data), rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return (rep.pixelsWide, rep.pixelsHigh)
+        }
+        return nil
     }
 }
