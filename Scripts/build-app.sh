@@ -28,9 +28,21 @@ if [[ -n "${CLIPDECK_BUILD_NUMBER:-}" ]]; then
     plutil -replace CFBundleVersion -string "$CLIPDECK_BUILD_NUMBER" "$APP/Contents/Info.plist"
 fi
 
-identity="${CLIPDECK_SIGNING_IDENTITY:--}"
+identity="${CLIPDECK_SIGNING_IDENTITY:-}"
+local_identity="${CLIPDECK_LOCAL_IDENTITY:-ClipDeck Local Signing}"
+if [[ -z "$identity" ]]; then
+    # Prefer a stable local identity: ad-hoc builds change the code hash on every
+    # rebuild, which silently invalidates the Accessibility (TCC) grant.
+    if security find-certificate -c "$local_identity" >/dev/null 2>&1; then
+        identity="$local_identity"
+    else
+        identity="-"
+        echo "warning: ad-hoc signing. Accessibility permission will need to be re-granted after every rebuild." >&2
+        echo "         Run Scripts/setup-local-signing.sh once to fix this." >&2
+    fi
+fi
 sign_args=(--force --sign "$identity")
-if [[ "$identity" != "-" ]]; then
+if [[ "$identity" != "-" && "$identity" != "$local_identity" ]]; then
     sign_args+=(--options runtime --timestamp)
 fi
 if [[ -n "${CLIPDECK_SIGNING_KEYCHAIN:-}" ]]; then

@@ -144,6 +144,7 @@ public final class SettingsViewModel: ObservableObject {
     private nonisolated(unsafe) var inlineHotkeyMonitor: Any?
     private var pinboardsSubscription: AnyCancellable?
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var accessibilityPollTimer: Timer?
 
     public init(environment: AppEnvironment) {
         self.environment = environment
@@ -189,6 +190,7 @@ public final class SettingsViewModel: ObservableObject {
     deinit {
         if let inlineHotkeyMonitor { NSEvent.removeMonitor(inlineHotkeyMonitor) }
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        accessibilityPollTimer?.invalidate()
     }
 
     public func refreshAccessibilityStatus() {
@@ -196,11 +198,35 @@ public final class SettingsViewModel: ObservableObject {
         if granted != isAccessibilityGranted {
             isAccessibilityGranted = granted
         }
+        if granted {
+            accessibilityPollTimer?.invalidate()
+            accessibilityPollTimer = nil
+        }
     }
 
     public func requestAccessibilityPermission() {
         environment.pasteService.requestAccessibilityPermission()
+        environment.pasteService.openAccessibilitySettings()
         refreshAccessibilityStatus()
+        startAccessibilityPolling()
+    }
+
+    /// As an LSUIElement app we may not receive didBecomeActive after the user
+    /// toggles the switch in System Settings, so poll briefly until granted.
+    private func startAccessibilityPolling() {
+        guard !isAccessibilityGranted, accessibilityPollTimer == nil else { return }
+        var remaining = 120
+        accessibilityPollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                remaining -= 1
+                guard let self, remaining > 0 else {
+                    timer.invalidate()
+                    self?.accessibilityPollTimer = nil
+                    return
+                }
+                self.refreshAccessibilityStatus()
+            }
+        }
     }
 
     // MARK: - Excluded Apps

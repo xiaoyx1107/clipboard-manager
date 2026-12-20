@@ -422,6 +422,11 @@ public struct SettingsView: View {
                 Text("授权后，选择卡片可自动向目标应用注入 ⌘V，并在使用粘贴队列时自动推进下一项。未授权时自动降级为「仅复制」，可手动 ⌘V 粘贴。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if !settings.isAccessibilityGranted {
+                    Text("如果系统设置里 ClipDeck 已经是打开状态却仍显示未授权，说明那条记录属于旧版本（更新或重新安装后会失效）：请在列表中选中 ClipDeck，点「−」删除，再点「+」重新添加 /Applications/ClipDeck.app 并打开开关。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
         }
     }

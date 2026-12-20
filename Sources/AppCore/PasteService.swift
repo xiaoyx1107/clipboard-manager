@@ -37,6 +37,14 @@ public final class PasteService {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
+    /// The system prompt appears only once per app identity; opening the pane
+    /// directly lets the user fix a stale (still-checked but invalid) entry.
+    public func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     @discardableResult
     public func copy(_ item: ClipItemDTO, plainText: Bool = false) -> Bool {
         guard writeToPasteboard(item, plainText: plainText) else { return false }
@@ -77,35 +85,34 @@ public final class PasteService {
             return
         }
 
-        if target.isActive {
-            // The non-activating panel never deactivated the target app; preserve its
-            // single-window Z-order and inject as soon as key focus returns to it.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
-                guard target.isActive, pasteboard.changeCount == version,
-                      Self.injectCommandV() else { return }
-                onInjected(version)
-            }
-            return
+        // The non-activating panel never deactivates the target app, so an active
+        // target is not enough: the panel stays key during its hide animation and
+        // would swallow ⌘V. Inject only once key focus has left all our windows.
+        if !target.isActive {
+            // Activate without `.activateAllWindows` so background windows of the
+            // target app stay behind other apps.
+            target.activate()
         }
-
-        // Activate without `.activateAllWindows` so background windows of the target
-        // app stay behind other apps, and retry briefly until activation completes.
-        target.activate()
         attemptInjection(into: target, pasteboard: pasteboard, version: version,
-                         remainingAttempts: 14, onInjected: onInjected)
+                         remainingAttempts: 30, onInjected: onInjected)
+    }
+
+    /// True while one of ClipDeck's own windows (panel, popover) still holds key focus.
+    private static var ownWindowHoldsKeyFocus: Bool {
+        NSApp.windows.contains { $0.isKeyWindow && $0.isVisible }
     }
 
     private func attemptInjection(into target: NSRunningApplication, pasteboard: NSPasteboard,
                                   version: Int, remainingAttempts: Int,
                                   onInjected: @escaping (Int) -> Void) {
         guard !target.isTerminated, pasteboard.changeCount == version else { return }
-        if target.isActive {
+        if target.isActive, !Self.ownWindowHoldsKeyFocus {
             guard Self.injectCommandV() else { return }
             onInjected(version)
             return
         }
         guard remainingAttempts > 0 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
             self?.attemptInjection(into: target, pasteboard: pasteboard, version: version,
                                    remainingAttempts: remainingAttempts - 1, onInjected: onInjected)
         }
