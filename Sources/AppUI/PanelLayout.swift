@@ -4,15 +4,57 @@ import AppKit
 final class PanelLayout {
     /// Full cards that fit in the strip; Page Up/Down move this many cards.
     var visibleCards = 1
+    /// Current rendered square side length of cards in the strip.
+    var cardSide: CGFloat = HistoryView.cardSide
     let scrollMetrics = ScrollMetrics()
 }
 
-/// Scrolls by the known offset of each card.
+/// Scrolls by the known offset of each card and resolves card screen coordinates.
+@MainActor
 final class ScrollMetrics {
     private weak var scrollView: NSScrollView?
+    private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
+    @MainActor var onScroll: (() -> Void)?
 
+    deinit {
+        if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
+    }
+
+    @MainActor
     func attach(_ scrollView: NSScrollView) {
+        guard self.scrollView !== scrollView else { return }
+        if let boundsObserver {
+            NotificationCenter.default.removeObserver(boundsObserver)
+            self.boundsObserver = nil
+        }
         self.scrollView = scrollView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        boundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.onScroll?()
+            }
+        }
+    }
+
+    /// Screen-space rectangle of the card at `index` inside the horizontal strip.
+    @MainActor
+    func cardScreenRect(at index: Int, side: CGFloat) -> NSRect? {
+        guard let scrollView, let doc = scrollView.documentView, let window = scrollView.window else {
+            return nil
+        }
+        let stride = side + HistoryView.spacing
+        let rectInDoc = NSRect(
+            x: HistoryView.ringInset + CGFloat(index) * stride,
+            y: HistoryView.ringInset,
+            width: side,
+            height: side
+        )
+        let rectInWindow = doc.convert(rectInDoc, to: nil)
+        return window.convertToScreen(rectInWindow)
     }
 
     /// Scrolls only if the selected card extends beyond the viewport.

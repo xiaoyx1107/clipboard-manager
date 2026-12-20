@@ -29,8 +29,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let viewModel = HistoryViewModel(environment: env)
             self.viewModel = viewModel
             settingsViewModel = SettingsViewModel(environment: env)
-            panelController = PanelController(viewModel: viewModel)
-            editor = ItemEditorController(viewModel: viewModel)
+            let panel = PanelController(viewModel: viewModel)
+            panelController = panel
+            let itemEditor = ItemEditorController(viewModel: viewModel, panelController: panel)
+            panel.itemPopover = itemEditor
+            editor = itemEditor
             env.monitor.start()
             env.retention.applyNow()
             env.retention.startPeriodic()
@@ -41,7 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
 
-            viewModel.editHandler = { [weak self] item in self?.editor?.show(item: item) }
+            viewModel.previewHandler = { [weak self] item in self?.editor?.togglePreview(item: item) }
+            viewModel.editHandler = { [weak self] item in self?.openEditor(for: item) }
             viewModel.openSettingsHandler = { [weak self] in self?.openSettings() }
             recordingSubscription = env.recording.$isPaused.sink { [weak self] paused in
                 self?.updatePauseMenu(paused)
@@ -148,8 +152,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func newTextItem() {
-        environment?.targetApp = NSWorkspace.shared.frontmostApplication
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.bundleIdentifier != Bundle.main.bundleIdentifier {
+            environment?.targetApp = frontmost
+        }
         viewModel?.requestNewTextItem()
+    }
+
+    private func openEditor(for item: ClipItemDTO?) {
+        if viewModel?.isPanelVisible != true {
+            panelController?.show()
+        }
+        editor?.show(item: item)
     }
 
     @objc func toggleRecording() {

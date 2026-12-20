@@ -276,6 +276,47 @@ struct HistoryChecks {
               && HotkeyLabel.string(keyCode: UInt32(kVK_ANSI_0), modifiers: UInt32(cmdKey)) == "⌘0"
               && HotkeyLabel.string(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey)) == "⌘P",
               "HotkeyLabel maps ANSI digits and letters accurately")
+
+        // 7. Anchored card popover: large image stays compact and never breaks subsequent text prefill.
+        let hugeImg = try uiStore.recordItem(.init(
+            type: .image, plainText: nil, previewText: "图片 2560 × 1440",
+            payload: makePixelPNG(width: 2560, height: 1440),
+            payloadExtension: "png", uti: "public.png"
+        ))
+        let multiLineText = "第一行：会议纪要\n第二行：确认卡片正上方编辑框尺寸与原文完整预填充\n第三行：完成粘贴队列与快捷键体验"
+        let textItem = try uiStore.recordItem(.init(
+            type: .text, plainText: multiLineText, previewText: multiLineText,
+            sourceBundleID: "com.apple.Notes", sourceAppName: "备忘录"
+        ))
+        vm.refresh()
+        let popover = ItemEditorController(viewModel: vm)
+        popover.togglePreview(item: hugeImg)
+        let imgSize = popover.currentPanelSize ?? .zero
+        check(popover.isVisible && popover.mode == .preview && imgSize.width <= 320 && imgSize.height <= 290,
+              "huge 2560x1440 image stays within compact card-sized popover (\(imgSize))")
+
+        // Switch immediately from huge image to text preview, then enter in-place edit mode.
+        popover.togglePreview(item: textItem)
+        let textSize = popover.currentPanelSize ?? .zero
+        check(popover.mode == .preview && popover.displayedText == multiLineText
+              && textSize.width <= 270 && textSize.height <= 280,
+              "text preview after huge image stays card-sized and prefills full original content")
+        popover.enterEditMode()
+        check(popover.mode == .edit && popover.displayedText == multiLineText,
+              "switching preview to inline edit preserves original text")
+
+        if let snapDir = ProcessInfo.processInfo.environment["CLIPDECK_POPOVER_SNAP_DIR"] {
+            let url = URL(fileURLWithPath: snapDir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            if let editPNG = popover.renderSnapshot(appearance: .darkAqua) {
+                try? editPNG.write(to: url.appendingPathComponent("popover-edit-dark.png"))
+            }
+            popover.togglePreview(item: hugeImg)
+            if let imgPNG = popover.renderSnapshot(appearance: .darkAqua) {
+                try? imgPNG.write(to: url.appendingPathComponent("popover-image-dark.png"))
+            }
+        }
+        popover.close(restorePanelFocus: false)
     }
 
     private static func makePixelPNG(width: Int, height: Int) -> Data {
@@ -284,6 +325,15 @@ struct HistoryChecks {
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
         )!
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            NSGradient(colors: [
+                NSColor(srgbRed: 0.18, green: 0.48, blue: 0.92, alpha: 1),
+                NSColor(srgbRed: 0.92, green: 0.42, blue: 0.58, alpha: 1),
+            ])?.draw(in: NSRect(x: 0, y: 0, width: width, height: height), angle: -30)
+            NSGraphicsContext.restoreGraphicsState()
+        }
         return rep.representation(using: .png, properties: [:])!
     }
 
