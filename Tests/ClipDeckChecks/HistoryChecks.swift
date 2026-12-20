@@ -351,6 +351,62 @@ struct HistoryChecks {
             }
         }
         popover.close(restorePanelFocus: false, commitIfEditing: false)
+
+        // 8. Opening or reopening the panel always selects the first item, clears multi-selection,
+        // and resets horizontal scroll position, while background refreshes preserve selection.
+        let reopenDir = dir.appendingPathComponent("reopen")
+        let reopenStore = try ClipStore(directory: reopenDir)
+        let oldest = try reopenStore.recordItem(.init(type: .text, plainText: "reopen-match oldest", previewText: "reopen-match oldest"))
+        let middle = try reopenStore.recordItem(.init(type: .text, plainText: "reopen-match middle", previewText: "reopen-match middle"))
+        let newest = try reopenStore.recordItem(.init(type: .text, plainText: "reopen-match newest", previewText: "reopen-match newest"))
+        let reopenEnv = AppEnvironment(store: reopenStore)
+        let reopenVM = HistoryViewModel(environment: reopenEnv)
+        let panelController = PanelController(viewModel: reopenVM)
+        defer { panelController.hide() }
+
+        // Background refresh while browsing preserves the user's current selection.
+        reopenVM.selectedID = oldest.id
+        reopenVM.refresh()
+        check(reopenVM.selectedID == oldest.id, "ordinary refresh preserves current selection")
+
+        // Opening the panel resets selection to the first (newest) item and clears multi-selection.
+        reopenVM.multiSelection = [oldest.id, middle.id]
+        panelController.show()
+        check(reopenVM.selectedID == newest.id && reopenVM.multiSelection.isEmpty,
+              "opening panel selects first item and clears multi-selection")
+
+        // Reopening after moving selection and capturing a newer item selects the new first item.
+        reopenVM.selectedID = middle.id
+        reopenVM.multiSelection = [middle.id]
+        panelController.hide()
+        let brandNew = try reopenStore.recordItem(.init(type: .text, plainText: "reopen-match latest", previewText: "reopen-match latest"))
+        panelController.toggle()
+        check(reopenVM.isPanelVisible && reopenVM.selectedID == brandNew.id && reopenVM.multiSelection.isEmpty,
+              "reopening panel via toggle selects newly captured first item")
+
+        // Async search refresh with selectFirst: true selects the first matching search result.
+        reopenVM.query = "reopen-match"
+        reopenVM.selectedID = oldest.id
+        reopenVM.multiSelection = [oldest.id]
+        panelController.hide()
+        panelController.show()
+        for _ in 0..<40 {
+            if reopenVM.items.first?.id == brandNew.id && reopenVM.selectedID == brandNew.id { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        check(reopenVM.items.first?.id == brandNew.id && reopenVM.selectedID == brandNew.id && reopenVM.multiSelection.isEmpty,
+              "reopening panel with active search selects first matching item")
+        panelController.hide()
+
+        // ScrollMetrics.scrollToStart resets a manually scrolled strip back to x = 0.
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 260))
+        scrollView.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 2000, height: 260))
+        let scrollMetrics = ScrollMetrics()
+        scrollMetrics.attach(scrollView)
+        scrollView.contentView.scroll(to: NSPoint(x: 640, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scrollMetrics.scrollToStart()
+        check(scrollMetrics.currentOffset == 0, "scrollToStart resets horizontal scroll offset to leading edge")
     }
 
     private static func makePixelPNG(width: Int, height: Int) -> Data {

@@ -11,17 +11,19 @@ final class PanelLayout {
 
 /// Scrolls by the known offset of each card and resolves card screen coordinates.
 @MainActor
-final class ScrollMetrics {
+package final class ScrollMetrics {
     private weak var scrollView: NSScrollView?
     private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
     @MainActor var onScroll: (() -> Void)?
+
+    package init() {}
 
     deinit {
         if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
     }
 
     @MainActor
-    func attach(_ scrollView: NSScrollView) {
+    package func attach(_ scrollView: NSScrollView) {
         guard self.scrollView !== scrollView else { return }
         if let boundsObserver {
             NotificationCenter.default.removeObserver(boundsObserver)
@@ -55,6 +57,19 @@ final class ScrollMetrics {
         )
         let rectInWindow = doc.convert(rectInDoc, to: nil)
         return window.convertToScreen(rectInWindow)
+    }
+
+    /// Resets the strip to the first card at the leading edge.
+    @MainActor
+    package func scrollToStart() {
+        guard let scrollView else { return }
+        scroll(to: 0, in: scrollView)
+    }
+
+    /// Current horizontal scroll offset, exposed for tests.
+    @MainActor
+    package var currentOffset: CGFloat? {
+        scrollView?.contentView.bounds.minX
     }
 
     /// Scrolls only if the selected card extends beyond the viewport.

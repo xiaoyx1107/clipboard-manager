@@ -129,12 +129,12 @@ public final class HistoryViewModel: ObservableObject {
 
     // MARK: - Loading
 
-    public func refresh() {
+    public func refresh(selectFirst: Bool = false) {
         environment.collections.reload()
-        reloadItems()
+        reloadItems(selectFirst: selectFirst)
     }
 
-    private func reloadItems() {
+    private func reloadItems(selectFirst: Bool = false) {
         searchTask?.cancel()
         if let id = activeCollectionID, !collections.contains(where: { $0.id == id }) {
             activeCollectionID = nil
@@ -146,20 +146,24 @@ public final class HistoryViewModel: ObservableObject {
         } else if trimmed.isEmpty {
             items = store.recent(limit: 500, type: typeFilter, sourceBundleID: sourceFilter, sort: sort)
         } else {
+            if selectFirst {
+                selection.multiSelection = []
+                selectedID = items.first?.id
+            }
             searchTask = Task { [weak self] in
                 guard let self else { return }
                 let results = await self.store.searchHistory(trimmed, type: self.typeFilter,
                                                              sourceBundleID: self.sourceFilter, sort: self.sort)
                 guard !Task.isCancelled, self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
                 self.items = results
-                self.updateSelection()
+                self.updateSelection(selectFirst: selectFirst)
             }
             return
         }
-        updateSelection()
+        updateSelection(selectFirst: selectFirst)
     }
 
-    private func updateSelection() {
+    private func updateSelection(selectFirst: Bool = false) {
         let membership = store.collectionMembership()
         pinnedByItem = membership
         pinnedIDs = Set(membership.keys)
@@ -167,11 +171,16 @@ public final class HistoryViewModel: ObservableObject {
         media.prune(keeping: Set(items.map(\.id)))
         media.loadSourceIcons(for: sourceApps.map(\.bundleID))
 
-        selection.multiSelection = selection.multiSelection.filter { id in items.contains { $0.id == id } }
-        if let selectedID, !items.contains(where: { $0.id == selectedID }) {
-            self.selectedID = items.first?.id
-        } else if selectedID == nil {
+        if selectFirst {
+            selection.multiSelection = []
             selectedID = items.first?.id
+        } else {
+            selection.multiSelection = selection.multiSelection.filter { id in items.contains { $0.id == id } }
+            if let selectedID, !items.contains(where: { $0.id == selectedID }) {
+                self.selectedID = items.first?.id
+            } else if selectedID == nil {
+                selectedID = items.first?.id
+            }
         }
     }
 
