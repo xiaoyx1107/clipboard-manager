@@ -305,18 +305,52 @@ struct HistoryChecks {
         check(popover.mode == .edit && popover.displayedText == multiLineText,
               "switching preview to inline edit preserves original text")
 
+        // Nonmodal dismissal auto-saves modified text, while explicit Cancel discards it.
+        let autoSavedText = multiLineText + "\n第四行：点击外部自动保存"
+        popover.setDraftTextForTesting(autoSavedText)
+        popover.close(restorePanelFocus: false, commitIfEditing: true)
+        check(uiStore.fullText(for: uiStore.item(id: textItem.id)!) == autoSavedText,
+              "auto-closing nonmodal edit popover preserves edits")
+
+        popover.show(item: uiStore.item(id: textItem.id))
+        popover.setDraftTextForTesting("应被取消丢弃的草稿")
+        popover.close(restorePanelFocus: false, commitIfEditing: false)
+        check(uiStore.fullText(for: uiStore.item(id: textItem.id)!) == autoSavedText,
+              "explicit cancel discards edit popover draft")
+
+        // Delete + undo restores deleted record and its collection pin.
+        let undoBoard = uiStore.createCollection(name: "撤销测试")
+        uiStore.pin(itemID: textItem.id, to: undoBoard.id)
+        vm.refresh()
+        vm.selectedID = textItem.id
+        vm.deleteSelected()
+        check(uiStore.item(id: textItem.id) == nil && vm.statusNotice?.canUndoDelete == true,
+              "deleting item offers undo status notice")
+        let undone = vm.undoLastDelete()
+        check(undone && uiStore.items(in: undoBoard.id).contains(where: { uiStore.fullText(for: $0) == autoSavedText }),
+              "undoLastDelete restores deleted item and collection membership")
+
+        // Native menu bar shortcut mapping & custom panel appearance contrast guard.
+        let defaultEquiv = HotkeyManager.Hotkey.default.menuKeyEquivalent
+        check(defaultEquiv?.key == "v" && defaultEquiv?.modifiers == [.shift, .command],
+              "default hotkey exposes native menu keyEquivalent in Apple modifier order")
+
+        popover.show(item: vm.selectedItem)
         if let snapDir = ProcessInfo.processInfo.environment["CLIPDECK_POPOVER_SNAP_DIR"] {
             let url = URL(fileURLWithPath: snapDir, isDirectory: true)
             try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             if let editPNG = popover.renderSnapshot(appearance: .darkAqua) {
                 try? editPNG.write(to: url.appendingPathComponent("popover-edit-dark.png"))
             }
+            if let editLightPNG = popover.renderSnapshot(appearance: .aqua) {
+                try? editLightPNG.write(to: url.appendingPathComponent("popover-edit-light.png"))
+            }
             popover.togglePreview(item: hugeImg)
             if let imgPNG = popover.renderSnapshot(appearance: .darkAqua) {
                 try? imgPNG.write(to: url.appendingPathComponent("popover-image-dark.png"))
             }
         }
-        popover.close(restorePanelFocus: false)
+        popover.close(restorePanelFocus: false, commitIfEditing: false)
     }
 
     private static func makePixelPNG(width: Int, height: Int) -> Data {

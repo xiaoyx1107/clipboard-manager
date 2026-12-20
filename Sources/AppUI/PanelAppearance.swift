@@ -18,7 +18,29 @@ struct PanelAppearance {
     var transparency: Double
 
     var tint: NSColor {
-        (color ?? Self.systemTint).withAlphaComponent(1 - transparency)
+        effectiveTint(
+            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        )
+    }
+
+    func effectiveTint(reduceTransparency: Bool, increaseContrast: Bool) -> NSColor {
+        if reduceTransparency {
+            return (color ?? NSColor.windowBackgroundColor).withAlphaComponent(1.0)
+        }
+        let baseAlpha = 1 - transparency
+        let alpha = increaseContrast ? min(1.0, baseAlpha + 0.18) : baseAlpha
+        return (color ?? Self.systemTint).withAlphaComponent(alpha)
+    }
+
+    /// Forces a legible light or dark appearance when a custom tint dominates the panel,
+    /// preventing white-on-white or black-on-black toolbar controls.
+    var preferredAppearance: NSAppearance? {
+        guard let color else { return nil }
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let opacity = reduceTransparency ? 1.0 : (1 - transparency)
+        guard opacity >= 0.45 else { return nil }
+        return NSAppearance(named: color.wcagLuminance > 0.42 ? .aqua : .darkAqua)
     }
 
     init(defaults: UserDefaults = .standard) {

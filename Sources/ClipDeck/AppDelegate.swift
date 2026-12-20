@@ -14,12 +14,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var editor: ItemEditorController?
     private let hotkeyManager = HotkeyManager()
     private var statusItem: NSStatusItem?
-    private var settingsWindow: NSWindow?
+    private var settingsWindowController: SettingsWindowController?
+    private var showPanelMenuItem: NSMenuItem?
     private var pauseMenuItem: NSMenuItem?
     private var pasteStackMenuItem: NSMenuItem?
     private var recordingSubscription: AnyCancellable?
     private var stackSubscription: AnyCancellable?
-    private var settingsCloseObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -58,6 +58,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusMenu()
                 self?.updateStackIntegration(count: env.stack.items.count)
             }
+            settingsViewModel?.onPanelHeightChanged = { [weak self] in
+                self?.panelController?.repositionIfVisible()
+            }
 
             registerHotkey(HotkeyManager.Hotkey.load())
             setupStatusItem()
@@ -89,20 +92,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
         let show = NSMenuItem(title: "显示剪贴板面板", action: #selector(togglePanel), keyEquivalent: "")
-        let pasteNext = NSMenuItem(title: "粘贴队列下一项 (⌃⇧V)", action: #selector(pasteNextFromStack), keyEquivalent: "")
+        showPanelMenuItem = show
+
+        let pasteNext = NSMenuItem(title: "粘贴队列下一项", action: #selector(pasteNextFromStack), keyEquivalent: "v")
+        pasteNext.keyEquivalentModifierMask = [.control, .shift]
         pasteNext.isHidden = true
         pasteStackMenuItem = pasteNext
-        let pause = NSMenuItem(title: "暂停记录", action: #selector(toggleRecording), keyEquivalent: "")
+
+        let newItem = NSMenuItem(title: "新建文本项…", action: #selector(newTextItem), keyEquivalent: "n")
+        newItem.keyEquivalentModifierMask = [.command]
+
+        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.keyEquivalentModifierMask = [.command]
+
+        let pause = NSMenuItem(title: "暂停记录", action: #selector(toggleRecording), keyEquivalent: "m")
+        pause.keyEquivalentModifierMask = [.shift, .command]
         pauseMenuItem = pause
+
+        let quit = NSMenuItem(title: "退出 ClipDeck", action: #selector(quit), keyEquivalent: "q")
+        quit.keyEquivalentModifierMask = [.command]
+
         menu.items = [
             show,
             pasteNext,
-            NSMenuItem(title: "新建文本项…", action: #selector(newTextItem), keyEquivalent: ""),
-            NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ","),
+            newItem,
+            settings,
             .separator(),
             pause,
             .separator(),
-            NSMenuItem(title: "退出 ClipDeck", action: #selector(quit), keyEquivalent: "q"),
+            quit,
         ]
         for menuItem in menu.items { menuItem.target = self }
         updatePauseMenu(environment?.recording.isPaused ?? false)
@@ -111,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStackIntegration(count: Int) {
         if count > 0 {
-            pasteStackMenuItem?.title = "粘贴队列下一项（剩余 \(count) 项，⌃⇧V）"
+            pasteStackMenuItem?.title = "粘贴队列下一项（剩余 \(count) 项）"
             pasteStackMenuItem?.isHidden = false
             hotkeyManager.setStackAction { [weak self] in self?.pasteNextFromStack() }
         } else {
@@ -122,12 +140,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusMenu() {
         let hotkey = HotkeyManager.Hotkey.load()
-        statusItem?.menu?.items.first?.title = "显示剪贴板面板 (\(hotkey.label))"
+        if let equiv = hotkey.menuKeyEquivalent {
+            showPanelMenuItem?.title = "显示剪贴板面板"
+            showPanelMenuItem?.keyEquivalent = equiv.key
+            showPanelMenuItem?.keyEquivalentModifierMask = equiv.modifiers
+        } else {
+            showPanelMenuItem?.title = "显示剪贴板面板 (\(hotkey.label))"
+            showPanelMenuItem?.keyEquivalent = ""
+            showPanelMenuItem?.keyEquivalentModifierMask = []
+        }
     }
 
     private func updatePauseMenu(_ paused: Bool) {
+        // Use a toggled verb label without combining it with a checkmark (`menus.md › Toggled items`).
         pauseMenuItem?.title = paused ? "恢复记录" : "暂停记录"
-        pauseMenuItem?.state = paused ? .on : .off
+        pauseMenuItem?.state = .off
         statusItem?.button?.image = paused ? MenuBarIcon.paused : MenuBarIcon.recording
     }
 
@@ -172,29 +199,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openSettings() {
         guard let settingsViewModel else { return }
-        if settingsWindow == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 620),
-                styleMask: [.titled, .closable, .miniaturizable],
-                backing: .buffered, defer: false
-            )
-            window.title = "ClipDeck 设置"
-            window.contentViewController = NSHostingController(rootView: SettingsView(settings: settingsViewModel))
-            window.isReleasedWhenClosed = false
-            window.center()
-            settingsWindow = window
-            settingsCloseObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.settingsViewModel?.commitAllPendingRenames()
-                }
-            }
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController(settings: settingsViewModel)
         }
-        settingsViewModel.refreshAccessibilityStatus()
-        settingsViewModel.refreshPinboards()
-        NSApp.activate(ignoringOtherApps: true)
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        settingsWindowController?.present()
     }
 
     @objc func quit() {
