@@ -126,7 +126,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
     }
 
     public func toggle() {
-        if panel.isVisible { hide() } else { show() }
+        if panel.isVisible && viewModel.isPanelVisible { hide() } else { show() }
     }
 
     public func repositionIfVisible() {
@@ -143,7 +143,8 @@ public final class PanelController: NSObject, NSWindowDelegate {
         viewModel.isPanelVisible = true
         viewModel.clearTransientNotice()
         positionPanel()
-        viewModel.refresh()
+        viewModel.refresh(selectFirst: true)
+        layout.scrollMetrics.scrollToStart()
         animationToken += 1
         let token = animationToken
         let frame = panel.frame
