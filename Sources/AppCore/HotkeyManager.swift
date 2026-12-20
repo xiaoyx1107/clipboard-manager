@@ -32,6 +32,17 @@ public final class HotkeyManager: @unchecked Sendable {
 
         public var label: String { HotkeyLabel.string(keyCode: keyCode, modifiers: modifiers) }
 
+        /// Native key equivalent and modifier mask for `NSMenuItem` rendering.
+        public var menuKeyEquivalent: (key: String, modifiers: NSEvent.ModifierFlags)? {
+            guard let key = HotkeyLabel.menuKeyEquivalent(for: keyCode) else { return nil }
+            var flags: NSEvent.ModifierFlags = []
+            if modifiers & UInt32(controlKey) != 0 { flags.insert(.control) }
+            if modifiers & UInt32(optionKey) != 0 { flags.insert(.option) }
+            if modifiers & UInt32(shiftKey) != 0 { flags.insert(.shift) }
+            if modifiers & UInt32(cmdKey) != 0 { flags.insert(.command) }
+            return (key, flags)
+        }
+
         // MARK: Persistence
 
         public static func load() -> Hotkey {
@@ -169,6 +180,12 @@ public enum HotkeyLabel {
             result += keyNames[keyCode] ?? "Key(\(keyCode))"
         }
         return result
+    }
+
+    public static func menuKeyEquivalent(for keyCode: UInt32) -> String? {
+        if keyCode == kVK_Space { return " " }
+        guard let name = keyNames[keyCode], name.count == 1 else { return nil }
+        return name.lowercased()
     }
 
     /// Converts AppKit modifier flags into Carbon modifier bits.

@@ -1,16 +1,77 @@
 import AppCore
 import AppKit
 import AppStorage
+import Carbon
 import Combine
 import Foundation
 import ServiceManagement
 import UniformTypeIdentifiers
+
+/// Panes in the macOS preference toolbar window.
+public enum SettingsTab: String, CaseIterable, Identifiable {
+    case general
+    case appearance
+    case privacy
+    case collections
+    case permissions
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .general: return "通用"
+        case .appearance: return "外观"
+        case .privacy: return "历史与隐私"
+        case .collections: return "收藏夹"
+        case .permissions: return "权限"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .general: return "gearshape"
+        case .appearance: return "paintbrush"
+        case .privacy: return "hand.raised"
+        case .collections: return "pin"
+        case .permissions: return "lock.shield"
+        }
+    }
+
+    public var preferredHeight: CGFloat {
+        switch self {
+        case .general: return 270
+        case .appearance: return 275
+        case .privacy: return 460
+        case .collections: return 360
+        case .permissions: return 190
+        }
+    }
+}
+
+/// Human-friendly row for an excluded application (icon + localized display name, never raw bundle IDs).
+public struct ExcludedAppRow: Identifiable, Equatable {
+    public let bundleID: String
+    public let displayName: String
+    public let icon: NSImage?
+    public var id: String { bundleID }
+}
 
 /// Settings state without macro-based wrappers (@AppStorage/@State need the
 /// SwiftUIMacros plugin, which is absent from Command Line Tools).
 @MainActor
 public final class SettingsViewModel: ObservableObject {
     public let environment: AppEnvironment
+
+    @Published public var selectedTab: SettingsTab {
+        didSet {
+            environment.preferences.selectedSettingsTab = selectedTab.rawValue
+            if oldValue != selectedTab {
+                stopInlineHotkeyRecording()
+                commitAllPendingRenames()
+                onSelectedTabChanged?(selectedTab)
+            }
+        }
+    }
 
     @Published public var launchAtLogin: Bool {
         didSet {
@@ -24,10 +85,12 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     @Published public var showClearConfirmation = false
+    @Published public var pendingDeletePinboard: CollectionDTO?
     @Published public var newPinboardName = ""
     @Published public private(set) var pinboards: [CollectionDTO] = []
     @Published public var pinboardDrafts: [UUID: String] = [:]
     @Published public private(set) var isAccessibilityGranted: Bool
+    @Published public private(set) var excludedApps: [ExcludedAppRow] = []
 
     @Published public var maxHistoryItems: Int {
         didSet {
@@ -45,7 +108,10 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     @Published public var excludedBundleIDs: String {
-        didSet { UserDefaults.standard.set(excludedBundleIDs, forKey: "excludedBundleIDs") }
+        didSet {
+            UserDefaults.standard.set(excludedBundleIDs, forKey: "excludedBundleIDs")
+            rebuildExcludedApps()
+        }
     }
 
     @Published public var ignoreConfidential: Bool {
@@ -58,19 +124,30 @@ public final class SettingsViewModel: ObservableObject {
 
     /// Panel height as a percentage of the screen (25–100).
     @Published public var panelHeightPercent: Double {
-        didSet { UserDefaults.standard.set(panelHeightPercent, forKey: "panelHeightPercent") }
+        didSet {
+            UserDefaults.standard.set(panelHeightPercent, forKey: "panelHeightPercent")
+            onPanelHeightChanged?()
+        }
     }
 
     @Published public var hotkeyLabel: String
+    @Published public private(set) var isRecordingHotkey = false
+    @Published public private(set) var hotkeyErrorMessage: String?
 
     /// Re-registers the global hotkey; wired by the app delegate.
     public var onHotkeyChanged: ((HotkeyManager.Hotkey) -> Void)?
-    private var recorder: HotkeyRecorderController?
+    /// Live-repositions the main panel if open when height changes.
+    public var onPanelHeightChanged: (() -> Void)?
+    /// Keeps the native preference toolbar window title and height synced with the active tab.
+    public var onSelectedTabChanged: ((SettingsTab) -> Void)?
+
+    private nonisolated(unsafe) var inlineHotkeyMonitor: Any?
     private var pinboardsSubscription: AnyCancellable?
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
 
     public init(environment: AppEnvironment) {
         self.environment = environment
+        selectedTab = SettingsTab(rawValue: environment.preferences.selectedSettingsTab) ?? .general
         isAccessibilityGranted = environment.pasteService.isAccessibilityGranted
         launchAtLogin = SMAppService.mainApp.status == .enabled
         let defaults = UserDefaults.standard
@@ -83,6 +160,7 @@ public final class SettingsViewModel: ObservableObject {
         let storedHeight = defaults.double(forKey: "panelHeightPercent")
         panelHeightPercent = (25...100).contains(storedHeight) ? storedHeight : 30
         hotkeyLabel = HotkeyManager.Hotkey.load().label
+        rebuildExcludedApps()
 
         pinboardsSubscription = environment.collections.$collections.sink { [weak self] updated in
             guard let self else { return }
@@ -109,6 +187,7 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     deinit {
+        if let inlineHotkeyMonitor { NSEvent.removeMonitor(inlineHotkeyMonitor) }
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
     }
 
@@ -124,6 +203,33 @@ public final class SettingsViewModel: ObservableObject {
         refreshAccessibilityStatus()
     }
 
+    // MARK: - Excluded Apps
+
+    private func parsedExcludedBundleIDs() -> [String] {
+        excludedBundleIDs
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func rebuildExcludedApps() {
+        let ids = parsedExcludedBundleIDs()
+        excludedApps = ids.map { bundleID in
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                let name = FileManager.default.displayName(atPath: url.path)
+                let icon = NSWorkspace.shared.icon(forFile: url.path)
+                return ExcludedAppRow(bundleID: bundleID, displayName: name, icon: icon)
+            }
+            let fallbackName = bundleID.split(separator: ".").last.map(String.init) ?? bundleID
+            return ExcludedAppRow(bundleID: bundleID, displayName: fallbackName, icon: nil)
+        }
+    }
+
+    public func removeExcludedApp(bundleID: String) {
+        let remaining = parsedExcludedBundleIDs().filter { $0 != bundleID }
+        excludedBundleIDs = remaining.joined(separator: ", ")
+    }
+
     public func pickExcludedApps() {
         let panel = NSOpenPanel()
         panel.title = "选择要忽略的应用"
@@ -135,10 +241,7 @@ public final class SettingsViewModel: ObservableObject {
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         guard panel.runModal() == .OK else { return }
 
-        var existing = excludedBundleIDs
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        var existing = parsedExcludedBundleIDs()
         for url in panel.urls {
             if let bundleID = Bundle(url: url)?.bundleIdentifier, !existing.contains(bundleID) {
                 existing.append(bundleID)
@@ -198,19 +301,66 @@ public final class SettingsViewModel: ObservableObject {
         environment.collections.delete(id: id)
     }
 
-    // MARK: - Hotkey
+    // MARK: - Inline Hotkey Recording
 
     public func recordHotkey() {
-        if recorder == nil {
-            recorder = HotkeyRecorderController { [weak self] hotkey in
-                self?.hotkeyLabel = hotkey.label
-                self?.onHotkeyChanged?(hotkey)
-            }
+        if isRecordingHotkey {
+            stopInlineHotkeyRecording()
+        } else {
+            startInlineHotkeyRecording()
         }
-        recorder?.show()
+    }
+
+    public func startInlineHotkeyRecording() {
+        stopInlineHotkeyRecording()
+        hotkeyErrorMessage = nil
+        isRecordingHotkey = true
+        inlineHotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let consumed = MainActor.assumeIsolated {
+                self.handleInlineHotkeyEvent(event)
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    public func stopInlineHotkeyRecording() {
+        if let inlineHotkeyMonitor {
+            NSEvent.removeMonitor(inlineHotkeyMonitor)
+            self.inlineHotkeyMonitor = nil
+        }
+        isRecordingHotkey = false
+        hotkeyErrorMessage = nil
+    }
+
+    private func handleInlineHotkeyEvent(_ event: NSEvent) -> Bool {
+        guard isRecordingHotkey else { return false }
+        let keyCode = UInt32(event.keyCode)
+        if keyCode == UInt32(kVK_Escape) {
+            stopInlineHotkeyRecording()
+            return true
+        }
+        // Ignore bare modifier keys while the user holds ⌘ / ⇧ / ⌃ / ⌥.
+        let modifierKeyCodes: Set<UInt32> = [54, 55, 56, 57, 58, 59, 60, 61, 62]
+        guard !modifierKeyCodes.contains(keyCode) else { return true }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let carbonMods = HotkeyLabel.carbonModifiers(from: flags)
+        let hotkey = HotkeyManager.Hotkey(keyCode: keyCode, modifiers: carbonMods)
+        guard hotkey.isValid else {
+            hotkeyErrorMessage = "快捷键需包含 ⌘ 或 ⌃，请重新按下（Esc 取消）"
+            NSSound.beep()
+            return true
+        }
+        hotkey.save()
+        hotkeyLabel = hotkey.label
+        stopInlineHotkeyRecording()
+        onHotkeyChanged?(hotkey)
+        return true
     }
 
     public func resetHotkey() {
+        stopInlineHotkeyRecording()
         HotkeyManager.Hotkey.resetToDefault()
         let hotkey = HotkeyManager.Hotkey.default
         hotkeyLabel = hotkey.label

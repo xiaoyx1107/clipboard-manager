@@ -4,6 +4,25 @@ import AppStorage
 import Combine
 import Foundation
 
+/// Semantic status notice shown in the toolbar without colliding with item counts.
+public struct StatusNotice: Equatable {
+    public enum Kind: Equatable {
+        case info
+        case success
+        case error
+    }
+
+    public let kind: Kind
+    public let message: String
+    public let canUndoDelete: Bool
+
+    public init(kind: Kind, message: String, canUndoDelete: Bool = false) {
+        self.kind = kind
+        self.message = message
+        self.canUndoDelete = canUndoDelete
+    }
+}
+
 /// View model behind the history panel. Exposes list state and
 /// keyboard-driven actions while delegating services to `AppEnvironment`.
 @MainActor
@@ -30,7 +49,31 @@ public final class HistoryViewModel: ObservableObject {
     @Published public var typeFilter: ClipContentType?
     @Published public var sourceFilter: String?
     @Published public var sort: ClipSort = .recentlyUsed
-    @Published public var statusMessage: String?
+    @Published public var statusNotice: StatusNotice?
+    @Published public var showShortcutsPopover = false
+
+    public var statusMessage: String? {
+        get { statusNotice?.message }
+        set {
+            if let newValue {
+                statusNotice = StatusNotice(kind: .info, message: newValue)
+            } else {
+                statusNotice = nil
+            }
+        }
+    }
+
+    public func setStatus(_ kind: StatusNotice.Kind, _ message: String, canUndoDelete: Bool = false) {
+        statusNotice = StatusNotice(kind: kind, message: message, canUndoDelete: canUndoDelete)
+    }
+
+    public func clearTransientNotice() {
+        statusNotice = nil
+    }
+
+    public func dismissStatusNotice() {
+        statusNotice = nil
+    }
 
     public let media = MediaLoader()
 
@@ -53,8 +96,21 @@ public final class HistoryViewModel: ObservableObject {
     private var pasteService: PasteService { environment.pasteService }
     private var stack: StackEngine { environment.stack }
 
+    private struct DeletedItemBackup {
+        let type: ClipContentType
+        let plainText: String?
+        let previewText: String
+        let payload: Data?
+        let payloadExtension: String?
+        let uti: String?
+        let sourceBundleID: String?
+        let sourceAppName: String?
+        let collectionIDs: Set<UUID>
+    }
+
     private var collectionSubscription: AnyCancellable?
     private var searchTask: Task<Void, Never>?
+    private var lastDeletedItems: [DeletedItemBackup] = []
 
     public init(environment: AppEnvironment) {
         self.environment = environment
@@ -164,12 +220,26 @@ public final class HistoryViewModel: ObservableObject {
     public func toggleMultiSelect() {
         guard let id = selectedID else { return }
         if multiSelection.contains(id) { multiSelection.remove(id) } else { multiSelection.insert(id) }
-        statusMessage = multiSelection.isEmpty ? nil : "已选 \(multiSelection.count) 项"
+        if multiSelection.isEmpty {
+            statusNotice = nil
+        } else {
+            setStatus(.info, "已选 \(multiSelection.count) 项")
+        }
     }
 
     public func selectAllOrNone() {
         multiSelection = multiSelection.count == items.count ? [] : Set(items.map(\.id))
-        statusMessage = multiSelection.isEmpty ? nil : "已选 \(multiSelection.count) 项"
+        if multiSelection.isEmpty {
+            statusNotice = nil
+        } else {
+            setStatus(.info, "已选 \(multiSelection.count) 项")
+        }
+    }
+
+    public func clearMultiSelection() {
+        guard !multiSelection.isEmpty else { return }
+        multiSelection = []
+        statusNotice = nil
     }
 
     // MARK: - Paste / copy
@@ -203,7 +273,7 @@ public final class HistoryViewModel: ObservableObject {
             copied = pasteService.pasteRawText(text, into: target, prepareForInjection: hidePanel, onInjected: injected)
             if copied { for item in targets { store.touch(id: item.id) } }
         }
-        guard copied else { statusMessage = "无法读取或复制内容"; return }
+        guard copied else { setStatus(.error, "无法读取或复制内容"); return }
         multiSelection = []
         refresh()
     }
@@ -211,7 +281,7 @@ public final class HistoryViewModel: ObservableObject {
     private func mergedText(_ items: [ClipItemDTO]) -> String? {
         let texts = items.compactMap { store.fullText(for: $0) }
         guard texts.count == items.count else {
-            statusMessage = "所选项目中有无法合并为文本的内容"
+            setStatus(.error, "所选项目中有无法合并为文本的内容")
             return nil
         }
         return texts.joined(separator: "\n\n")
@@ -227,8 +297,12 @@ public final class HistoryViewModel: ObservableObject {
             guard let text = mergedText(targets) else { return }
             copied = pasteService.copyRawText(text)
         }
-        statusMessage = copied ? "已复制到剪贴板" : "无法读取或复制内容"
-        if copied { multiSelection = [] }
+        if copied {
+            setStatus(.success, "已复制到剪贴板")
+            multiSelection = []
+        } else {
+            setStatus(.error, "无法读取或复制内容")
+        }
     }
 
     // MARK: - Preview / edit / create / quick actions
@@ -259,7 +333,7 @@ public final class HistoryViewModel: ObservableObject {
             .map { URL(fileURLWithPath: String($0)) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
         guard !urls.isEmpty else {
-            statusMessage = "原文件已不存在"
+            setStatus(.error, "原文件已不存在")
             return
         }
         NSWorkspace.shared.activateFileViewerSelecting(urls)
@@ -309,10 +383,10 @@ public final class HistoryViewModel: ObservableObject {
     public func togglePin(_ item: ClipItemDTO, in collection: CollectionDTO) {
         if isPinned(item, in: collection) {
             environment.collections.unpin(itemID: item.id, from: collection.id)
-            statusMessage = "已从「\(collection.name)」移除"
+            setStatus(.info, "已从「\(collection.name)」移除")
         } else {
             _ = environment.collections.pin(itemID: item.id, to: collection)
-            statusMessage = "已收藏到「\(collection.name)」"
+            setStatus(.success, "已收藏到「\(collection.name)」")
         }
     }
 
@@ -324,7 +398,7 @@ public final class HistoryViewModel: ObservableObject {
             for item in targets {
                 environment.collections.unpin(itemID: item.id, from: active.id)
             }
-            statusMessage = "已从「\(active.name)」移除"
+            setStatus(.info, "已从「\(active.name)」移除")
             return
         }
 
@@ -335,14 +409,14 @@ public final class HistoryViewModel: ObservableObject {
                     environment.collections.unpin(itemID: item.id, from: collectionID)
                 }
             }
-            statusMessage = "已取消收藏"
+            setStatus(.info, "已取消收藏")
         } else {
             var destination = collections.first
             for item in targets {
                 destination = environment.collections.pin(itemID: item.id, to: destination)
             }
             if let destination {
-                statusMessage = "已收藏到「\(destination.name)」"
+                setStatus(.success, "已收藏到「\(destination.name)」")
             }
         }
     }
@@ -357,7 +431,21 @@ public final class HistoryViewModel: ObservableObject {
         typeFilter != nil || sourceFilter != nil || sort != .recentlyUsed
     }
 
+    public var activeSourceFilterName: String? {
+        guard let sourceFilter else { return nil }
+        return sourceApps.first(where: { $0.bundleID == sourceFilter })?.displayName ?? sourceFilter
+    }
+
     public func clearFilters() {
+        typeFilter = nil
+        sourceFilter = nil
+        sort = .recentlyUsed
+        refresh()
+    }
+
+    public func clearSearchAndFilters() {
+        query = ""
+        searchExpanded = false
         typeFilter = nil
         sourceFilter = nil
         sort = .recentlyUsed
@@ -374,9 +462,13 @@ public final class HistoryViewModel: ObservableObject {
         if stack.next?.id != previousHead {
             pasteService.syncStackHead(stack)
         }
-        statusMessage = additions.count == 1
-            ? "已加入粘贴队列（共 \(stack.items.count) 项，可直接 ⌘V 粘贴）"
-            : "已加入 \(additions.count) 项到粘贴队列（共 \(stack.items.count) 项，可直接 ⌘V 粘贴）"
+        let pasteHint = environment.pasteService.isAccessibilityGranted ? "⌘V" : "⌃⇧V"
+        setStatus(
+            .success,
+            additions.count == 1
+                ? "已加入队列（共 \(stack.items.count) 项，按 \(pasteHint) 粘贴）"
+                : "已加入 \(additions.count) 项到队列（共 \(stack.items.count) 项）"
+        )
         multiSelection = []
     }
 
@@ -398,12 +490,70 @@ public final class HistoryViewModel: ObservableObject {
     public func deleteSelected() {
         let doomed = targets
         guard !doomed.isEmpty else { return }
+        let maxBackupBytes: Int64 = 25 * 1024 * 1024
+        lastDeletedItems = doomed.map { item in
+            let fullText = store.fullText(for: item) ?? item.plainText
+            let payload: Data?
+            if item.type == .image || item.type == .richText,
+               (item.payloadByteSize ?? 0) <= maxBackupBytes {
+                payload = store.payloadData(for: item)
+            } else {
+                payload = nil
+            }
+            let ext = item.payloadPath.map { URL(fileURLWithPath: $0).pathExtension }.flatMap { $0.isEmpty ? nil : $0 }
+            return DeletedItemBackup(
+                type: item.type,
+                plainText: fullText,
+                previewText: item.previewText,
+                payload: payload,
+                payloadExtension: ext,
+                uti: item.payloadUTI,
+                sourceBundleID: item.sourceBundleID,
+                sourceAppName: item.sourceAppName,
+                collectionIDs: pinnedByItem[item.id] ?? []
+            )
+        }
         stack.remove(ids: store.delete(ids: doomed.map(\.id)))
         multiSelection = []
         refresh()
+        setStatus(.info, doomed.count == 1 ? "已删除 1 项" : "已删除 \(doomed.count) 项", canUndoDelete: true)
+    }
+
+    @discardableResult
+    public func undoLastDelete() -> Bool {
+        guard !lastDeletedItems.isEmpty else { return false }
+        let backups = lastDeletedItems
+        lastDeletedItems = []
+        let existingCollectionIDs = Set(collections.map(\.id))
+        var firstRestored: UUID?
+        for backup in backups.reversed() {
+            if let restored = try? store.recordItem(ClipStore.NewItem(
+                type: backup.type,
+                plainText: backup.plainText,
+                previewText: backup.previewText,
+                payload: backup.payload,
+                payloadExtension: backup.payloadExtension,
+                uti: backup.uti,
+                sourceBundleID: backup.sourceBundleID,
+                sourceAppName: backup.sourceAppName
+            )) {
+                firstRestored = restored.id
+                for cid in backup.collectionIDs where existingCollectionIDs.contains(cid) {
+                    store.pin(itemID: restored.id, to: cid)
+                }
+            }
+        }
+        environment.collections.reload()
+        refresh()
+        if let firstRestored {
+            selectedID = firstRestored
+        }
+        setStatus(.success, "已撤销删除")
+        return true
     }
 
     public func clearHistory() {
+        lastDeletedItems = []
         Task { await environment.retention.clearAll() }
     }
 }

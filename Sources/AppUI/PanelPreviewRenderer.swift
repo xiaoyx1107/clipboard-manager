@@ -47,12 +47,12 @@ public enum PanelPreviewRenderer {
                     ? [Color(red: 0.28, green: 0.19, blue: 0.18), Color(white: 0.15), Color(red: 0.17, green: 0.21, blue: 0.30)]
                     : [Color(red: 0.96, green: 0.87, blue: 0.76), Color(white: 0.90), Color(red: 0.74, green: 0.83, blue: 0.94)]
                 let shape = RoundedRectangle(cornerRadius: PanelController.cornerRadius, style: .continuous)
+                let border: Color = dark ? .white.opacity(0.16) : .black.opacity(0.12)
                 let view = HistoryView(viewModel: entry.3, panelController: controller)
                     .background(shape.fill(Color(nsColor: background.tint)))
                     .background(shape.fill(LinearGradient(colors: backdrop, startPoint: .leading, endPoint: .trailing)))
-                    .overlay(shape.strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
-                    .padding(.top, PanelController.margin)
-                    .padding(.horizontal, PanelController.margin)
+                    .overlay(shape.strokeBorder(border, lineWidth: 0.5))
+                    .padding(PanelController.margin)
                     .background(Color(white: dark ? 0.2 : 0.7))
                 guard let png = render(view, size: entry.2, appearance: entry.1) else {
                     FileHandle.standardError.write("render failed: \(entry.0)\n".data(using: .utf8)!)

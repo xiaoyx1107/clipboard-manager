@@ -48,7 +48,7 @@ final class ScrollMetrics {
         }
         let stride = side + HistoryView.spacing
         let rectInDoc = NSRect(
-            x: HistoryView.ringInset + CGFloat(index) * stride,
+            x: HistoryView.inset + CGFloat(index) * stride,
             y: HistoryView.ringInset,
             width: side,
             height: side
@@ -65,9 +65,9 @@ final class ScrollMetrics {
         let trailing = leading + width
         let target: CGFloat
         if leading < viewport.minX - 1.5 {
-            target = leading - HistoryView.spacing
+            target = leading - (HistoryView.inset - HistoryView.ringInset)
         } else if trailing > viewport.maxX + 1.5 {
-            target = trailing - viewport.width + HistoryView.spacing
+            target = trailing - viewport.width + (HistoryView.inset - HistoryView.ringInset)
         } else {
             return
         }

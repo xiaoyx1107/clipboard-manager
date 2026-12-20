@@ -11,6 +11,7 @@ public struct HistoryView: View {
     @ObservedObject private var stack: StackEngine
     @ObservedObject private var recording: RecordingState
     @ObservedObject private var preferences: PanelPreferences
+    @ObservedObject private var accessibility = DisplayAccessibilityState.shared
     let panelController: PanelController
 
     /// Distance from the panel edge to the first card.
@@ -18,7 +19,7 @@ public struct HistoryView: View {
     public static let spacing: CGFloat = 24
     public static let cardSide: CGFloat = 232
     /// Toolbar zone: search, tabs and the "more" menu, measured from the panel top.
-    public static let toolbarHeight: CGFloat = 59
+    public static let toolbarHeight: CGFloat = 58
 
     public init(viewModel: HistoryViewModel, panelController: PanelController) {
         self.viewModel = viewModel
@@ -55,9 +56,13 @@ public struct HistoryView: View {
     // MARK: - Toolbar
 
     private var toolbar: some View {
-        // Controls centred; status on the left, the "more" menu on the right.
-        ZStack {
-            HStack(spacing: 12) {
+        HStack(spacing: 12) {
+            leadingStatus
+                .frame(minWidth: 72, alignment: .leading)
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
                 searchControl
                 tabs
                 // Only the paused state is worth showing; recording is the norm.
@@ -66,94 +71,236 @@ public struct HistoryView: View {
                         HStack(spacing: 6) {
                             Circle().fill(Color.orange).frame(width: 8, height: 8)
                             Text("已暂停")
-                                .font(.system(size: 15, weight: .medium))
+                                .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(.primary)
+                                .fixedSize()
                         }
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(HoverCapsuleBackdrop(isActive: true, activeTint: .systemOrange))
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("点击恢复记录 (⌘M)")
+                    .help("点击恢复记录 (⇧⌘M)")
+                    .accessibilityLabel("剪贴板记录已暂停，点击恢复")
                 }
 
                 Button { viewModel.promptNewCollection() } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        .frame(width: 30, height: 30)
+                        .background(HoverCapsuleBackdrop(isCircle: true))
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .help("新建收藏夹")
+                .accessibilityLabel("新建收藏夹")
             }
+            .layoutPriority(1)
 
-            HStack {
-                if let message = viewModel.statusMessage {
-                    Label(message, systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else {
-                    Text("共 \(viewModel.items.count) 项")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                Spacer(minLength: 0)
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                activeFilterChips
                 moreMenu
             }
+            .frame(minWidth: 72, alignment: .trailing)
         }
         .padding(.horizontal, 20)
+        .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.22), value: viewModel.searchExpanded)
         .onChange(of: viewModel.typeFilter) { _, _ in viewModel.refresh() }
         .onChange(of: viewModel.sourceFilter) { _, _ in viewModel.refresh() }
         .onChange(of: viewModel.sort) { _, _ in viewModel.refresh() }
     }
 
-    /// A bare magnifier until used, then a search field in its place. The field
-    /// stays in the hierarchy either way so it can take focus first.
+    private var leadingStatus: some View {
+        HStack(spacing: 8) {
+            Text("共 \(viewModel.items.count) 项")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .fixedSize()
+
+            if let notice = viewModel.statusNotice {
+                statusNoticePill(notice)
+            }
+        }
+    }
+
+    private func statusNoticePill(_ notice: StatusNotice) -> some View {
+        let icon: String
+        let iconColor: Color
+        switch notice.kind {
+        case .success:
+            icon = "checkmark.circle.fill"
+            iconColor = .green
+        case .error:
+            icon = "exclamationmark.triangle.fill"
+            iconColor = .orange
+        case .info:
+            icon = "info.circle.fill"
+            iconColor = .accentColor
+        }
+        return HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(iconColor)
+            Text(notice.message)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            if notice.canUndoDelete {
+                Button("撤销") { _ = viewModel.undoLastDelete() }
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .buttonStyle(.plain)
+                    .help("撤销删除 (⌘Z)")
+            }
+            Button { viewModel.dismissStatusNotice() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(
+            Color.primary.opacity(accessibility.increaseContrast ? 0.14 : 0.08),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                Color.primary.opacity(accessibility.increaseContrast ? 0.28 : 0.10),
+                lineWidth: 0.5
+            )
+        )
+    }
+
+    @ViewBuilder
+    private var activeFilterChips: some View {
+        if let type = viewModel.typeFilter {
+            filterChip(label: type.displayName) { viewModel.typeFilter = nil }
+        }
+        if let appName = viewModel.activeSourceFilterName {
+            filterChip(label: appName) { viewModel.sourceFilter = nil }
+        }
+        if viewModel.sort != .recentlyUsed {
+            filterChip(label: viewModel.sort.displayName) { viewModel.sort = .recentlyUsed }
+        }
+    }
+
+    private func filterChip(label: String, onClear: @escaping () -> Void) -> some View {
+        Button(action: onClear) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(
+                Color.accentColor.opacity(accessibility.increaseContrast ? 0.24 : 0.16),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    Color.accentColor.opacity(accessibility.increaseContrast ? 0.60 : 0.35),
+                    lineWidth: 0.5
+                )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("清除「\(label)」筛选")
+        .accessibilityLabel("清除筛选 \(label)")
+    }
+
+    /// A bare magnifier until used, then a capsule search field in its place.
+    /// The NSSearchField stays in the hierarchy either way so it can take focus first.
     private var searchControl: some View {
         ZStack {
-            SearchField(
-                text: viewModel.query,
-                onCreate: { panelController.searchField = $0 }
-            ) { value in
-                viewModel.query = value
-                viewModel.queryChanged()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                SearchField(
+                    text: viewModel.query,
+                    onCreate: { panelController.searchField = $0 }
+                ) { value in
+                    viewModel.query = value
+                    viewModel.queryChanged()
+                }
+                if !viewModel.query.isEmpty {
+                    Button {
+                        viewModel.query = ""
+                        panelController.searchField?.stringValue = ""
+                        if let editor = panelController.searchField?.currentEditor() {
+                            editor.string = ""
+                        }
+                        viewModel.refresh()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索词")
+                }
             }
-            .frame(width: viewModel.searchExpanded ? 220 : 0, height: 30)
+            .padding(.horizontal, 10)
+            .frame(width: viewModel.searchExpanded ? 216 : 0, height: 30)
+            .background(
+                Capsule().fill(Color.primary.opacity(accessibility.increaseContrast ? 0.14 : 0.08))
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    Color.primary.opacity(accessibility.increaseContrast ? 0.32 : 0.14),
+                    lineWidth: accessibility.increaseContrast ? 1.0 : 0.5
+                )
+            )
             .opacity(viewModel.searchExpanded ? 1 : 0)
+            .allowsHitTesting(viewModel.searchExpanded)
 
             if !viewModel.searchExpanded {
                 Button { panelController.focusSearchField() } label: {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        .frame(width: 30, height: 30)
+                        .background(HoverCapsuleBackdrop(isCircle: true))
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .help("搜索 (⌘F)")
+                .accessibilityLabel("搜索剪贴板")
             }
         }
     }
 
-    /// "剪贴板" plus one pill per collection; scrolls only once there are too
-    /// many to fit.
+    /// "剪贴板" plus one pill per collection; switches seamlessly to horizontal scrolling
+    /// as soon as labels exceed available width (never overflowing adjacent controls).
     private var tabs: some View {
-        Group {
-            if viewModel.collections.count > 6 {
-                ScrollView(.horizontal, showsIndicators: false) { tabRow }
-                    .frame(height: 32)
-                    .frame(maxWidth: 420)
-            } else {
+        ViewThatFits(in: .horizontal) {
+            tabRow
+            ScrollView(.horizontal, showsIndicators: false) {
                 tabRow
             }
+            .frame(height: 30)
         }
     }
 
     private var tabRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             tab(title: "剪贴板", systemImage: "clock.arrow.circlepath", tint: nil, id: nil)
             ForEach(Array(viewModel.collections.enumerated()), id: \.element.id) { index, collection in
                 tab(title: collection.name, systemImage: nil, tint: Self.tints[index % Self.tints.count], id: collection.id)
@@ -179,32 +326,34 @@ public struct HistoryView: View {
             HStack(spacing: 6) {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                 }
                 if let tint {
-                    Circle().fill(tint).frame(width: 10, height: 10)
+                    Circle().fill(tint).frame(width: 9, height: 9)
                 }
                 Text(title)
-                    .font(.system(size: 14, weight: active ? .semibold : .medium))
+                    .font(.system(size: 13.5, weight: active ? .semibold : .medium))
                     .lineLimit(1)
                     .fixedSize()
             }
             .foregroundStyle(Color.primary)
             .padding(.horizontal, 12)
-            .frame(height: 32)
-            .background(
-                Capsule().fill(active ? Color.primary.opacity(0.12) : Color.clear)
-            )
+            .frame(height: 30)
+            .background(HoverCapsuleBackdrop(isActive: active))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
     }
 
     private var moreMenu: some View {
         Menu {
             Button("新建文本项…") { viewModel.requestNewTextItem() }
+                .keyboardShortcut("n", modifiers: .command)
             Button("粘贴队列全部清空") { viewModel.clearStack() }
+                .disabled(stack.isEmpty)
             Divider()
             Picker("类型", selection: $viewModel.typeFilter) {
                 Text("全部").tag(ClipContentType?.none)
@@ -226,36 +375,51 @@ public struct HistoryView: View {
             }
             Divider()
             Button(recording.isPaused ? "恢复记录" : "暂停记录") { viewModel.toggleRecording() }
+                .keyboardShortcut("m", modifiers: [.shift, .command])
             Button("清空全部历史…", role: .destructive) { viewModel.confirmClearHistory() }
             Button("设置…") { viewModel.openSettingsHandler?() }
+                .keyboardShortcut(",", modifiers: .command)
             Divider()
-            // Reference only.
-            Text("↵ 粘贴    ⌥↵ 纯文本    ⇧↵ 加入队列    ⌘1–9 直选")
-            Text("空格 预览    ⌘E 编辑    ⇧空格 多选    ⌘B 收藏    ⌫ 删除")
-            Text("←→ 选择    Home/End 首尾    Fn+↑↓ 翻页    ⌘F 搜索    esc 关闭")
+            Button("快捷键一览…") { viewModel.showShortcutsPopover = true }
+                .keyboardShortcut("/", modifiers: .command)
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 30, height: 30)
+                    .background(HoverCapsuleBackdrop(isCircle: true))
+                    .contentShape(Circle())
+                if viewModel.hasActiveFilters {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 7, height: 7)
+                        .offset(x: -3, y: 3)
+                }
+            }
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("更多")
+        .help("更多选项")
+        .accessibilityLabel("更多选项")
+        .popover(isPresented: $viewModel.showShortcutsPopover, arrowEdge: .top) {
+            KeyboardShortcutsSheet()
+        }
     }
 
     // MARK: - Stack bar
 
     private var stackBar: some View {
-        HStack(spacing: 10) {
+        let nextShortcut = viewModel.environment.pasteService.isAccessibilityGranted ? "⌘V" : "⌃⇧V"
+        return HStack(spacing: 10) {
             Image(systemName: "square.stack.3d.up.fill")
                 .foregroundStyle(.orange)
             Text("粘贴队列 · \(stack.items.count) 项")
                 .font(.system(size: 13, weight: .medium))
+                .monospacedDigit()
             if let next = stack.next {
-                Text("下一项（⌘V）：\(next.previewText)")
+                Text("下一项（\(nextShortcut)）：\(next.previewText)")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -271,20 +435,20 @@ public struct HistoryView: View {
         .buttonStyle(.borderless)
         .padding(.horizontal, Self.inset)
         .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.10))
+        .background(Color.orange.opacity(accessibility.increaseContrast ? 0.18 : 0.10))
     }
 
     // MARK: - Card strip
 
     /// Scrolls requested, kept for the navigation benchmark.
     @MainActor static var scrollCount = 0
-    // Reserve room inside the scroll view for the focus ring at both ends.
+    // Reserve room inside the scroll view for the focus ring at top/bottom.
     static let ringInset: CGFloat = 6
 
     private var cardStrip: some View {
         GeometryReader { geometry in
             let side = Self.side(forStripHeight: geometry.size.height)
-            let visibleCards = max(1, Int((geometry.size.width + Self.spacing) / (side + Self.spacing)))
+            let visibleCards = max(1, Int((geometry.size.width - Self.inset * 2 + Self.spacing) / (side + Self.spacing)))
             let metrics = panelController.layout.scrollMetrics
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: Self.spacing) {
@@ -296,7 +460,8 @@ public struct HistoryView: View {
                     SelectionRings(selection: viewModel.selection, items: viewModel.items, side: side)
                         .allowsHitTesting(false)
                 }
-                .padding(Self.ringInset)
+                .padding(.horizontal, Self.inset)
+                .padding(.vertical, Self.ringInset)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .background {
                     ScrollLocator(metrics: metrics)
@@ -314,26 +479,47 @@ public struct HistoryView: View {
             }
             .overlay {
                 if viewModel.items.isEmpty {
-                    ContentUnavailableView(
-                        emptyTitle,
-                        systemImage: "clipboard",
-                        description: Text(emptyDescription)
-                    )
+                    ContentUnavailableView {
+                        Label(emptyTitle, systemImage: emptySymbol)
+                    } description: {
+                        Text(emptyDescription)
+                    } actions: {
+                        if recording.isPaused && viewModel.query.isEmpty && !viewModel.hasActiveFilters {
+                            Button("恢复记录") { viewModel.toggleRecording() }
+                                .buttonStyle(.borderedProminent)
+                        } else if !viewModel.query.isEmpty || viewModel.hasActiveFilters {
+                            Button("清除筛选") {
+                                panelController.searchField?.stringValue = ""
+                                if let editor = panelController.searchField?.currentEditor() {
+                                    editor.string = ""
+                                }
+                                viewModel.clearSearchAndFilters()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 }
             }
-            .padding([.horizontal, .top], -Self.ringInset)
+            .padding(.top, -Self.ringInset)
         }
-        .padding(.horizontal, Self.inset)
+    }
+
+    private var emptySymbol: String {
+        if !viewModel.query.isEmpty || viewModel.hasActiveFilters { return "magnifyingglass" }
+        if recording.isPaused { return "pause.circle" }
+        return "clipboard"
     }
 
     private var emptyTitle: String {
+        if !viewModel.query.isEmpty || viewModel.hasActiveFilters { return "没有匹配结果" }
         if recording.isPaused { return "记录已暂停" }
-        return viewModel.query.isEmpty ? "暂无剪贴板历史" : "没有匹配结果"
+        return "暂无剪贴板历史"
     }
 
     private var emptyDescription: String {
-        if recording.isPaused { return "点击「已暂停」恢复记录后，新复制的内容会出现在这里。" }
-        return viewModel.query.isEmpty ? "复制任意内容后，它会出现在这里。" : "换个关键词或筛选条件试试。"
+        if !viewModel.query.isEmpty || viewModel.hasActiveFilters { return "调整搜索词或清除当前筛选条件后再试。" }
+        if recording.isPaused { return "恢复记录后，新复制的内容会自动出现在这里。" }
+        return "复制任意文本、链接、图片或文件后，它会出现在这里。"
     }
 
     private func card(_ item: ClipItemDTO, side: CGFloat) -> some View {
@@ -347,8 +533,10 @@ public struct HistoryView: View {
             sourceIcon: viewModel.media.sourceIconSlot(forBundleID: item.sourceBundleID),
             side: side,
             previewFontSize: CGFloat(preferences.cardPreviewFontSize),
-            shortcutIndex: shortcut
+            shortcutIndex: shortcut,
+            increaseContrast: accessibility.increaseContrast
         )
+        .draggable(draggableValue(for: item))
         .onTapGesture(count: 2) {
             panelController.selectCard(item.id)
             viewModel.multiSelection = []
@@ -361,6 +549,10 @@ public struct HistoryView: View {
             await viewModel.media.loadFileIcon(for: item)
         }
         .onDisappear { viewModel.media.cancelThumbnailRequest(for: item.id) }
+    }
+
+    private func draggableValue(for item: ClipItemDTO) -> String {
+        viewModel.environment.store.fullText(for: item) ?? item.plainText ?? item.previewText
     }
 
     @ViewBuilder
@@ -388,12 +580,12 @@ public struct HistoryView: View {
             viewModel.addSelectedToStack()
         }
         Divider()
-        Button("快速预览 (空格)") {
+        Button("快速预览") {
             panelController.selectCard(item.id)
             viewModel.togglePreviewSelected()
         }
         if item.type != .image && item.type != .fileURL {
-            Button("编辑… (⌘E)") {
+            Button("编辑…") {
                 panelController.selectCard(item.id)
                 viewModel.editSelected()
             }
@@ -493,8 +685,18 @@ private struct ScrollFollower: View {
                 let priorIndex = items.firstIndex { $0.id == previous } ?? index
                 media.prefetchThumbnails(in: items, near: index, direction: index < priorIndex ? -1 : 1)
                 if previous != id {
-                    metrics.reveal(leading: CGFloat(index) * (side + HistoryView.spacing),
-                                   width: side + 2 * HistoryView.ringInset)
+                    let leading = HistoryView.inset + CGFloat(index) * (side + HistoryView.spacing) - HistoryView.ringInset
+                    metrics.reveal(leading: leading, width: side + 2 * HistoryView.ringInset)
+                    if NSWorkspace.shared.isVoiceOverEnabled {
+                        let item = items[index]
+                        let summary = String(item.previewText.replacingOccurrences(of: "\n", with: " ").prefix(60))
+                        let announcement = "第 \(index + 1) 项，\(item.type.displayName)，\(summary)"
+                        NSAccessibility.post(
+                            element: NSApp as Any,
+                            notification: .announcementRequested,
+                            userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.medium.rawValue]
+                        )
+                    }
                 }
             }
     }
@@ -525,7 +727,7 @@ private struct SelectionRings: View {
     }
 }
 
-/// NSSearchField-backed search box whose focus is managed by the panel.
+/// Borderless NSSearchField hosted inside a capsule pill whose focus is managed by the panel.
 struct SearchField: NSViewRepresentable {
     var text: String
     var onCreate: (NSSearchField) -> Void
@@ -535,9 +737,17 @@ struct SearchField: NSViewRepresentable {
         let field = NSSearchField()
         field.placeholderString = "搜索"
         field.font = NSFont.systemFont(ofSize: 13)
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        if let cell = field.cell as? NSSearchFieldCell {
+            cell.searchButtonCell = nil
+            cell.cancelButtonCell = nil
+            cell.usesSingleLineMode = true
+            cell.isScrollable = true
+        }
         field.delegate = context.coordinator
         field.stringValue = text
-        field.cell?.usesSingleLineMode = true
         onCreate(field)
         return field
     }
@@ -564,5 +774,49 @@ struct SearchField: NSViewRepresentable {
             guard let field = notification.object as? NSSearchField else { return }
             onChange(field.stringValue)
         }
+    }
+}
+
+/// Dedicated macOS keyboard shortcuts sheet opened via `⌘/` or the More menu.
+private struct KeyboardShortcutsSheet: View {
+    private let rows: [(String, String)] = [
+        ("↵ / ⌥↵", "粘贴选中项 / 纯文本粘贴"),
+        ("⌘1 – ⌘9", "直接粘贴前 9 项（加 ⌥ 纯文本）"),
+        ("⇧↵ / ⌘U", "加入粘贴队列 / 清空队列"),
+        ("空格 / ⌘E", "快速预览 / 原地编辑"),
+        ("⌘N / ⌘B", "新建文本项 / 收藏或取消"),
+        ("⌘C / ⇧⌘C", "仅复制 / 仅复制纯文本"),
+        ("⇧空格 / ⌘A", "多选或取消 / 全选（⇧⌘A 取消全选）"),
+        ("⌫ / ⌘Z", "删除选中项 / 撤销上次删除"),
+        ("← → / Fn+↑↓", "切换卡片 / 按屏翻页"),
+        ("⌘F / Tab", "聚焦搜索 / 在搜索与卡片间切换"),
+        ("⇧⌘M / ⌘,", "暂停或恢复记录 / 打开设置"),
+        ("Esc / ⌘W", "关闭浮窗或面板"),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("快捷键一览")
+                .font(.headline)
+            Divider()
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(rows, id: \.0) { shortcut, description in
+                    HStack(spacing: 12) {
+                        Text(shortcut)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .frame(width: 108, alignment: .leading)
+                        Text(description)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 370)
     }
 }

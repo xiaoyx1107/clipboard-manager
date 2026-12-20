@@ -19,6 +19,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
     private nonisolated(unsafe) var outsideClickMonitor: Any?
     private nonisolated(unsafe) var appSwitchObserver: NSObjectProtocol?
     private var appearanceSubscription: AnyCancellable?
+    private var accessibilitySubscription: AnyCancellable?
     private var isPresentingModal = false
 
     weak var searchField: NSSearchField?
@@ -57,8 +58,17 @@ public final class PanelController: NSObject, NSWindowDelegate {
         root.setHost(NSHostingView(rootView: HistoryView(viewModel: viewModel, panelController: self)))
         panel.contentView = root
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        appearanceSubscription = viewModel.environment.preferences.$panelAppearance.sink { [weak root] appearance in
+        appearanceSubscription = viewModel.environment.preferences.$panelAppearance.sink { [weak self, weak root] appearance in
+            self?.panel.appearance = appearance.preferredAppearance
             root?.setBackground(appearance)
+        }
+        accessibilitySubscription = DisplayAccessibilityState.shared.objectWillChange.sink { [weak self, weak root] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let appearance = self.viewModel.environment.preferences.panelAppearance
+                self.panel.appearance = appearance.preferredAppearance
+                root?.setBackground(appearance)
+            }
         }
         viewModel.modalPresentationHandler = { [weak self] work in
             guard let self else { work(); return }
@@ -119,12 +129,19 @@ public final class PanelController: NSObject, NSWindowDelegate {
         if panel.isVisible { hide() } else { show() }
     }
 
+    public func repositionIfVisible() {
+        guard panel.isVisible else { return }
+        positionPanel()
+        itemPopover?.positionPopover(animated: false)
+    }
+
     public func show() {
         if let frontmost = NSWorkspace.shared.frontmostApplication,
            frontmost.bundleIdentifier != Bundle.main.bundleIdentifier {
             viewModel.environment.targetApp = frontmost
         }
         viewModel.isPanelVisible = true
+        viewModel.clearTransientNotice()
         positionPanel()
         viewModel.refresh()
         animationToken += 1
@@ -133,7 +150,10 @@ public final class PanelController: NSObject, NSWindowDelegate {
 
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if animate {
-            panel.setFrame(frame.offsetBy(dx: 0, dy: -frame.height), display: false)
+            panel.alphaValue = 0
+            panel.setFrame(frame.offsetBy(dx: 0, dy: -min(frame.height, 96)), display: false)
+        } else {
+            panel.alphaValue = 1
         }
         // Keep the panel truly non-activating so the frontmost app retains active state
         // and its multi-window Z-order stays untouched.
@@ -143,22 +163,26 @@ public final class PanelController: NSObject, NSWindowDelegate {
         leaveSearch()
         guard animate else { return }
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.20
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             context.allowsImplicitAnimation = true
             panel.animator().setFrame(frame, display: true)
+            panel.animator().alphaValue = 1
         }, completionHandler: { [weak self] in
             // Only pin the exact frame if nothing newer started.
             MainActor.assumeIsolated {
                 guard let self, self.animationToken == token else { return }
                 self.panel.setFrame(frame, display: false)
+                self.panel.alphaValue = 1
             }
         })
     }
 
     public func hide() {
         guard panel.isVisible else { return }
-        itemPopover?.close(restorePanelFocus: false)
+        // Nonmodal popover saves any unsaved work on automatic dismissal (`popovers.md`).
+        itemPopover?.close(restorePanelFocus: false, commitIfEditing: true)
+        viewModel.showShortcutsPopover = false
         viewModel.isPanelVisible = false
         animationToken += 1
         let token = animationToken
@@ -175,22 +199,25 @@ public final class PanelController: NSObject, NSWindowDelegate {
 
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.orderOut(nil)
+            panel.alphaValue = 1
             return
         }
         let frame = panel.frame
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.14
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.duration = 0.15
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
             context.allowsImplicitAnimation = true
             panel.animator().setFrame(
-                NSRect(x: frame.minX, y: frame.minY - frame.height, width: frame.width, height: frame.height),
+                NSRect(x: frame.minX, y: frame.minY - min(frame.height, 84), width: frame.width, height: frame.height),
                 display: true
             )
+            panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.animationToken == token else { return }
                 self.panel.orderOut(nil)
                 self.panel.setFrame(frame, display: false)
+                self.panel.alphaValue = 1
             }
         })
     }
@@ -309,10 +336,14 @@ public final class PanelController: NSObject, NSWindowDelegate {
         let plainModifiers = flags.subtracting([.shift, .capsLock])
 
         switch event.keyCode {
-        case 53: // Esc closes the anchored preview/editor first, then clears search, then hides the panel.
+        case 53: // Esc closes shortcuts/preview first, then clears search, then hides the panel.
             if (searchField?.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
+            if vm.showShortcutsPopover {
+                vm.showShortcutsPopover = false
+                return true
+            }
             if itemPopover?.isVisible == true {
-                itemPopover?.close(restorePanelFocus: true)
+                itemPopover?.close(restorePanelFocus: true, commitIfEditing: false)
                 return true
             }
             if !vm.query.isEmpty {
@@ -361,19 +392,19 @@ public final class PanelController: NSObject, NSWindowDelegate {
             return true
         }
 
-        // While typing a query, text editing keys belong to the field (← →,
-        // space, delete), except ⌘ shortcuts and leaving the field.
+        // While typing a query, text editing keys (← →, ⌘A, ⌘C/V/X/Z, space, delete)
+        // belong to the search field; only Tab and non-editing panel commands run here.
         if searchEditing {
             switch (event.keyCode, plainModifiers) {
             case (48, _): // Tab: leave the search field
                 leaveSearch()
                 return true
-            case (0, .command): // ⌘A: select all items, not the query text
-                vm.selectAllOrNone()
-                return true
+            case (0, .command), (6, .command), (6, [.command, .shift]), (7, .command), (8, .command), (9, .command):
+                // Respect standard text-field shortcuts: ⌘A, ⌘Z, ⇧⌘Z, ⌘X, ⌘C, ⌘V.
+                return false
             default:
                 guard plainModifiers == .command || plainModifiers == [.command, .shift] else { return false }
-                return handleCommandKey(keyCode: event.keyCode, shift: hasShift)
+                return handleCommandKey(keyCode: event.keyCode, shift: hasShift, inSearch: true)
             }
         }
 
@@ -394,7 +425,9 @@ public final class PanelController: NSObject, NSWindowDelegate {
                focusSearchField() {
                 return false
             }
-            return handleCommandKey(keyCode: event.keyCode, shift: hasShift)
+            guard plainModifiers == .command || plainModifiers == [.command, .shift]
+                    || event.keyCode == 51 || event.keyCode == 117 else { return false }
+            return handleCommandKey(keyCode: event.keyCode, shift: hasShift, inSearch: false)
         }
     }
 
@@ -420,18 +453,26 @@ public final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func handleCommandKey(keyCode: UInt16, shift: Bool) -> Bool {
+    private func handleCommandKey(keyCode: UInt16, shift: Bool, inSearch: Bool) -> Bool {
         let vm = viewModel
         switch keyCode {
+        case 0 where !inSearch:                                    // ⌘A / ⇧⌘A
+            if shift { vm.clearMultiSelection() } else { vm.selectAllOrNone() }
+            return true
+        case 6 where !inSearch && !shift:                          // ⌘Z undo last delete
+            return vm.undoLastDelete()
         case 11, 2: vm.togglePinSelected(); return true            // ⌘B / ⌘D
+        case 13 where !shift: hide(); return true                  // ⌘W close panel
         case 14: vm.editSelected(); return true                    // ⌘E
+        case 43 where !shift: vm.openSettingsHandler?(); return true // ⌘, open Settings
+        case 44 where !shift: vm.showShortcutsPopover.toggle(); return true // ⌘/ shortcuts help
         case 45: vm.requestNewTextItem(); return true              // ⌘N
-        case 8 where shift: vm.copySelected(plainText: true); return true // ⌘⇧C
+        case 8 where shift: vm.copySelected(plainText: true); return true // ⇧⌘C
         case 8: vm.copySelected(plainText: false); return true     // ⌘C
         case 32: vm.clearStack(); return true                      // ⌘U
         case 3: focusSearchField(); return true                    // ⌘F
-        case 46: vm.toggleRecording(); return true                  // ⌘M
-        case 51, 117: vm.deleteSelected(); return true              // ⌫ / ⌦ (any modifiers)
+        case 46 where shift: vm.toggleRecording(); return true     // ⇧⌘M (respects standard ⌘M Minimize)
+        case 51, 117: vm.deleteSelected(); return true             // ⌫ / ⌦
         default: return false
         }
     }
@@ -474,22 +515,27 @@ private final class PanelRootView: NSView {
 
     override func layout() {
         super.layout()
+        // Consistent floating margin on all four edges so continuous rounded corners
+        // never clip awkwardly against the bottom edge of the screen.
         let frame = NSRect(
             x: PanelController.margin,
-            y: 0,
+            y: PanelController.margin,
             width: bounds.width - PanelController.margin * 2,
-            height: bounds.height - PanelController.margin
+            height: bounds.height - PanelController.margin * 2
         )
         subviews.forEach { $0.frame = frame }
     }
 }
 
-/// The visible panel: a behind-window blur plus a theme tint, clipped to a
-/// rounded rectangle.
+/// The visible panel: Liquid Glass on macOS 26+ (or behind-window blur on macOS 14–15)
+/// plus a theme tint, clipped to a continuous rounded rectangle. Automatically adapts to
+/// Reduce Transparency, Increase Contrast, and Light/Dark appearances.
 private final class PanelSurfaceView: NSView {
-    private let effect = NSVisualEffectView()
+    private let materialContainer = NSView()
+    private let fallbackEffect = NSVisualEffectView()
+    private var glassView: NSView?
     private let tint = NSView()
-    private var tintColor: NSColor = .clear
+    private var appearanceConfig = PanelAppearance()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -498,45 +544,86 @@ private final class PanelSurfaceView: NSView {
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
 
-        effect.material = .menu
-        effect.blendingMode = .behindWindow
-        // Non-activating panels may not count as "active"; keep the strong look.
-        effect.state = .active
-        addSubview(effect)
+        addSubview(materialContainer)
+
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = PanelController.cornerRadius
+            materialContainer.addSubview(glass)
+            glassView = glass
+        } else {
+            setupVisualEffect()
+        }
+        #else
+        setupVisualEffect()
+        #endif
 
         tint.wantsLayer = true
         tint.layer?.cornerRadius = PanelController.cornerRadius
         tint.layer?.cornerCurve = .continuous
-        tint.layer?.borderWidth = 0.5
-        tint.layer?.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
         addSubview(tint)
-        updateTint()
+        updateSurface()
+    }
+
+    private func setupVisualEffect() {
+        fallbackEffect.material = .menu
+        fallbackEffect.blendingMode = .behindWindow
+        // Non-activating panels may not count as "active"; keep the strong look.
+        fallbackEffect.state = .active
+        materialContainer.addSubview(fallbackEffect)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     func setBackground(_ appearance: PanelAppearance) {
-        // Keep the blur fully active even when the user dials down the tint.
-        tintColor = appearance.tint
-        updateTint()
+        appearanceConfig = appearance
+        updateSurface()
     }
 
     override func layout() {
         super.layout()
-        effect.frame = bounds
+        materialContainer.frame = bounds
+        if let glassView {
+            glassView.frame = materialContainer.bounds
+        } else {
+            fallbackEffect.frame = materialContainer.bounds
+        }
         tint.frame = bounds
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateTint()
+        updateSurface()
     }
 
-    private func updateTint() {
+    private func updateSurface() {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+
+        materialContainer.isHidden = reduceTransparency
+        let resolvedTint = appearanceConfig.effectiveTint(
+            reduceTransparency: reduceTransparency,
+            increaseContrast: increaseContrast
+        )
+
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
+            glass.tintColor = appearanceConfig.color?.withAlphaComponent(0.18)
+        }
+        #endif
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            tint.layer?.backgroundColor = tintColor.cgColor
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            tint.layer?.backgroundColor = resolvedTint.cgColor
+            tint.layer?.borderWidth = increaseContrast ? 1.0 : 0.5
+            let borderColor: NSColor = dark
+                ? NSColor.white.withAlphaComponent(increaseContrast ? 0.36 : 0.16)
+                : NSColor.black.withAlphaComponent(increaseContrast ? 0.28 : 0.12)
+            tint.layer?.borderColor = borderColor.cgColor
         }
         CATransaction.commit()
     }

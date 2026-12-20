@@ -26,7 +26,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     private var scrollView: NSScrollView?
     private var textView: EditorTextView?
     private var imageView: NSImageView?
-    private var swatchView: NSView?
+    private var swatchView: SwatchPreviewView?
     private var footerLabel: NSTextField?
     private var hintLabel: NSTextField?
 
@@ -43,9 +43,10 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
 
     private var selectionSubscription: AnyCancellable?
     private var itemsSubscription: AnyCancellable?
+    private var accessibilitySubscription: AnyCancellable?
 
-    private static let headerHeight: CGFloat = 36
-    private static let footerHeight: CGFloat = 22
+    private static let headerHeight: CGFloat = 40
+    private static let footerHeight: CGFloat = 24
     private static let arrowHeight: CGFloat = 9
     private static let cornerRadius: CGFloat = 14
 
@@ -55,6 +56,13 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         super.init()
         observeSelection()
         attachScrollFollow()
+        accessibilitySubscription = DisplayAccessibilityState.shared.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.isVisible else { return }
+                self.headerBar?.backgroundColor = self.headerNSColor(for: self.item)
+                self.bubbleView?.refreshAppearance()
+            }
+        }
     }
 
     public var isVisible: Bool {
@@ -164,8 +172,20 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         }
     }
 
-    public func close(restorePanelFocus: Bool = true) {
+    /// Exposed for automated tests verifying auto-save behavior on nonmodal dismissal.
+    package func setDraftTextForTesting(_ text: String) {
+        textView?.string = text
+        updateFooter()
+    }
+
+    public func close(restorePanelFocus: Bool = true, commitIfEditing: Bool = false) {
         guard let panel, panel.isVisible else { return }
+        if commitIfEditing, mode == .edit, currentText != loadedText,
+           !currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if commit() {
+                viewModel.setStatus(.success, "已自动保存修改")
+            }
+        }
         isExpanded = false
         panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
@@ -210,8 +230,8 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
                     self.applyModeConfiguration(placeCaretAtEnd: false)
                     self.positionPopover(animated: false)
                 } else if self.item != nil {
-                    // Clicking another card while editing closes the editor cleanly.
-                    self.close()
+                    // Automatically save unsaved edits when dismissing a nonmodal popover (`popovers.md`).
+                    self.close(restorePanelFocus: true, commitIfEditing: true)
                 }
             }
         }
@@ -296,12 +316,12 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
                 let hex = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let rgba = HexRGBA(hex: hex) {
                     swatchView.isHidden = false
-                    swatchView.layer?.backgroundColor = NSColor(
+                    swatchView.swatchColor = NSColor(
                         srgbRed: CGFloat(rgba.r) / 255,
                         green: CGFloat(rgba.g) / 255,
                         blue: CGFloat(rgba.b) / 255,
                         alpha: CGFloat(rgba.a) / 255
-                    ).cgColor
+                    )
                 }
             }
         }
@@ -316,11 +336,13 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
               let expand = expandButton else { return }
 
         headerBar.titleLabel.stringValue = headerTitle(for: item)
+        let expandLabel = isExpanded ? "恢复卡片大小" : "展开视图"
         expand.image = NSImage(
             systemSymbolName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-            accessibilityDescription: isExpanded ? "收起" : "展开"
+            accessibilityDescription: expandLabel
         )
-        expand.toolTip = isExpanded ? "恢复卡片大小" : "展开视图"
+        expand.toolTip = expandLabel
+        expand.setAccessibilityLabel(expandLabel)
 
         switch mode {
         case .preview:
@@ -459,10 +481,10 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         let targetFrame = NSRect(x: clampedX, y: clampedY, width: size.width, height: size.height)
         bubbleView.arrowX = min(max(anchorRect.midX - clampedX, 24), size.width - 24)
 
-        if animated {
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                context.duration = 0.14
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 panel.animator().setFrame(targetFrame, display: true)
             }
         } else {
@@ -497,12 +519,17 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         headerBar.layoutControls()
 
         let footerY: CGFloat = 0
-        footerLabel.frame = NSRect(x: 10, y: footerY + 4, width: cardRect.width * 0.54, height: 15)
+        let horizontalInset: CGFloat = 10
+        let usableWidth = max(40, cardRect.width - horizontalInset * 2)
+        let hintNeeded = ceil(hintLabel.attributedStringValue.size().width) + 4
+        let hintWidth = min(usableWidth * 0.58, hintNeeded)
+        let footerWidth = max(40, usableWidth - hintWidth - 6)
+        footerLabel.frame = NSRect(x: horizontalInset, y: footerY + 4, width: footerWidth, height: 16)
         hintLabel.frame = NSRect(
-            x: cardRect.width * 0.54,
+            x: cardRect.width - horizontalInset - hintWidth,
             y: footerY + 4,
-            width: cardRect.width * 0.46 - 10,
-            height: 15
+            width: hintWidth,
+            height: 16
         )
 
         var contentTop = cardRect.height - Self.headerHeight - 6
@@ -552,28 +579,10 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         return item.type.displayName
     }
 
-    private static let sourcePalette: [NSColor] = [
-        "#B04449", "#AB5524", "#906711", "#627921", "#388043", "#16805B",
-        "#117A81", "#306EAC", "#515EB4", "#7954A4", "#994D8F", "#AD436B",
-    ].compactMap { hex in
-        guard let rgba = HexRGBA(hex: hex) else { return nil }
-        return NSColor(
-            srgbRed: CGFloat(rgba.r) / 255,
-            green: CGFloat(rgba.g) / 255,
-            blue: CGFloat(rgba.b) / 255,
-            alpha: 1
-        )
-    }
-
     private func headerNSColor(for item: ClipItemDTO?) -> NSColor {
-        let fallback = NSColor(srgbRed: 0.30, green: 0.36, blue: 0.45, alpha: 1)
-        guard let bundleID = item?.sourceBundleID,
-              let hue = viewModel.media.sourceIconSlot(forBundleID: bundleID).sourceHue,
-              !Self.sourcePalette.isEmpty else {
-            return fallback
-        }
-        let count = Self.sourcePalette.count
-        return Self.sourcePalette[Int((hue * CGFloat(count)).rounded()) % count]
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let hue = item?.sourceBundleID.flatMap { viewModel.media.sourceIconSlot(forBundleID: $0).sourceHue }
+        return CardSourcePalette.nsColor(forHue: hue, increaseContrast: increaseContrast)
     }
 
     private func updateFooter() {
@@ -599,18 +608,18 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
             } else {
                 footerLabel.stringValue = dims
             }
-            hintLabel.stringValue = "↵ 粘贴 · Space 关闭"
+            hintLabel.stringValue = "↵ 粘贴 · 空格 关闭"
         case .color:
             let hex = loadedText.trimmingCharacters(in: .whitespacesAndNewlines)
             footerLabel.stringValue = "RGB " + (HexRGBA(hex: hex)?.rgbLabel ?? "—")
-            hintLabel.stringValue = "点击或 ⌘E 编辑"
+            hintLabel.stringValue = "双击或 ⌘E 编辑"
         case .fileURL:
             let count = loadedText.split(separator: "\n").count
             footerLabel.stringValue = count > 1 ? "共 \(count) 个文件" : "文件"
-            hintLabel.stringValue = "↵ 粘贴 · Space 关闭"
+            hintLabel.stringValue = "↵ 粘贴 · 空格 关闭"
         default:
             footerLabel.stringValue = "\(loadedText.count) 个字符"
-            hintLabel.stringValue = "点击或 ⌘E 编辑"
+            hintLabel.stringValue = "双击或 ⌘E 编辑"
         }
     }
 
@@ -633,7 +642,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     }
 
     @objc private func cancelTapped() {
-        close(restorePanelFocus: true)
+        close(restorePanelFocus: true, commitIfEditing: false)
     }
 
     @objc private func revealFiles() {
@@ -649,14 +658,14 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     @objc private func copyCurrent() {
         guard let item else { return }
         viewModel.environment.pasteService.copy(item)
-        viewModel.statusMessage = "已复制到剪贴板"
-        close(restorePanelFocus: true)
+        viewModel.setStatus(.success, "已复制到剪贴板")
+        close(restorePanelFocus: true, commitIfEditing: false)
     }
 
     @objc private func pasteCurrent() {
         guard let item else { return }
         let target = viewModel.environment.targetApp
-        close(restorePanelFocus: false)
+        close(restorePanelFocus: false, commitIfEditing: false)
         viewModel.environment.pasteService.paste(item, into: target) { [weak self] in
             self?.panelController?.hide()
         }
@@ -664,8 +673,8 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
 
     @objc private func saveOnly() {
         guard commit() else { return }
-        viewModel.statusMessage = "已保存修改"
-        close(restorePanelFocus: true)
+        viewModel.setStatus(.success, "已保存修改")
+        close(restorePanelFocus: true, commitIfEditing: false)
     }
 
     @objc private func saveAndPaste() {
@@ -673,7 +682,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         let target = viewModel.environment.targetApp
         let savedItem = item
         let fallbackText = currentText
-        close(restorePanelFocus: false)
+        close(restorePanelFocus: false, commitIfEditing: false)
         if let savedItem {
             viewModel.environment.pasteService.paste(savedItem, into: target) { [weak self] in
                 self?.panelController?.hide()
@@ -740,12 +749,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         header.setControls([leading, middle, primary, expand])
         bubble.containerView.addSubview(header)
 
-        let swatch = NSView()
-        swatch.wantsLayer = true
-        swatch.layer?.cornerRadius = 8
-        swatch.layer?.cornerCurve = .continuous
-        swatch.layer?.borderWidth = 0.5
-        swatch.layer?.borderColor = NSColor.separatorColor.cgColor
+        let swatch = SwatchPreviewView()
         swatch.isHidden = true
         bubble.containerView.addSubview(swatch)
 
@@ -782,6 +786,10 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         let image = NSImageView()
         image.imageScaling = .scaleProportionallyUpOrDown
         image.imageAlignment = .alignCenter
+        image.wantsLayer = true
+        image.layer?.cornerRadius = 6
+        image.layer?.cornerCurve = .continuous
+        image.layer?.masksToBounds = true
         image.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         image.setContentCompressionResistancePriority(.init(1), for: .vertical)
         image.setContentHuggingPriority(.init(1), for: .horizontal)
@@ -790,14 +798,14 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         bubble.containerView.addSubview(image)
 
         let footer = NSTextField(labelWithString: "")
-        footer.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        footer.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         footer.textColor = .secondaryLabelColor
         footer.lineBreakMode = .byTruncatingTail
         bubble.containerView.addSubview(footer)
 
         let hint = NSTextField(labelWithString: "")
-        hint.font = NSFont.systemFont(ofSize: 10)
-        hint.textColor = .tertiaryLabelColor
+        hint.font = NSFont.systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
         hint.alignment = .right
         hint.lineBreakMode = .byTruncatingTail
         bubble.containerView.addSubview(hint)
@@ -839,9 +847,9 @@ private final class EditorTextView: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if !isEditable, let onClickInPreview {
+        // Double-clicking enters edit mode while single-click drag preserves substring selection.
+        if !isEditable, event.clickCount >= 2, let onClickInPreview {
             onClickInPreview()
-            super.mouseDown(with: event)
             return
         }
         super.mouseDown(with: event)
@@ -934,21 +942,21 @@ private final class PopoverHeaderView: NSView {
 
     func layoutControls() {
         var rightX = bounds.width - 8
+        let height: CGFloat = 24
         for control in controls.reversed() where !control.isHidden {
             let width: CGFloat
             if control.image != nil {
-                width = 22
+                width = height
             } else {
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: control.font ?? NSFont.systemFont(ofSize: 11, weight: .medium),
+                    .font: control.font ?? NSFont.systemFont(ofSize: 11.5, weight: .medium),
                 ]
                 let textWidth = (control.title as NSString).size(withAttributes: attrs).width.rounded(.up)
-                width = max(36, textWidth + 14)
+                width = max(38, textWidth + 16)
             }
-            let height: CGFloat = 22
             rightX -= width
             control.frame = NSRect(x: rightX, y: (bounds.height - height) / 2, width: width, height: height)
-            rightX -= 5
+            rightX -= 6
         }
         let titleWidth = max(40, rightX - 10)
         titleLabel.frame = NSRect(x: 10, y: (bounds.height - 17) / 2, width: titleWidth, height: 17)
@@ -957,48 +965,88 @@ private final class PopoverHeaderView: NSView {
     static func makePillButton(title: String, target: AnyObject, action: Selector, prominent: Bool = false) -> NSButton {
         let button = PillButton(title: title, target: target, action: action)
         button.isProminent = prominent
+        button.setAccessibilityLabel(title)
         return button
     }
 
     static func makeIconButton(symbolName: String, target: AnyObject, action: Selector) -> NSButton {
         let button = PillButton(title: "", target: target, action: action)
-        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "展开视图")
         button.imagePosition = .imageOnly
+        button.setAccessibilityLabel("展开视图")
         return button
     }
 }
 
+/// High-contrast capsule button for the colored popover header.
+/// Secondary pills use a dark translucent scrim (>=7.8:1 with white text);
+/// the primary action uses a crisp white capsule with dark ink (>15:1).
 private final class PillButton: NSButton {
-    var isProminent = false
+    var isProminent = false { didSet { needsDisplay = true } }
+    private var isHovered = false { didSet { if oldValue != isHovered { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         isBordered = false
         wantsLayer = true
-        font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         contentTintColor = .white
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
     override func draw(_ dirtyRect: NSRect) {
-        let alpha: CGFloat = isHighlighted ? 0.36 : (isProminent ? 0.26 : 0.16)
-        let path = NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6)
-        NSColor.white.withAlphaComponent(alpha).setFill()
-        path.fill()
+        let radius = bounds.height / 2
+        let path = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+
+        let foreground: NSColor
+        if isProminent {
+            let alpha: CGFloat = isHighlighted ? 0.84 : (isHovered ? 0.94 : 1.0)
+            NSColor.white.withAlphaComponent(alpha).setFill()
+            path.fill()
+            foreground = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1.0)
+        } else {
+            let alpha: CGFloat = isHighlighted ? 0.36 : (isHovered ? 0.28 : 0.20)
+            NSColor.black.withAlphaComponent(alpha).setFill()
+            path.fill()
+            if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                NSColor.white.withAlphaComponent(0.35).setStroke()
+                path.lineWidth = 0.75
+                path.stroke()
+            }
+            foreground = .white
+        }
 
         if let image {
-            let side: CGFloat = 11
+            let side: CGFloat = 11.5
             let rect = NSRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
-            var config = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-            config = config.applying(.init(hierarchicalColor: .white))
+            var config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+            config = config.applying(.init(hierarchicalColor: foreground))
             image.withSymbolConfiguration(config)?.draw(in: rect)
             return
         }
 
+        let weight: NSFont.Weight = isProminent ? .semibold : .medium
+        let labelFont = NSFont.systemFont(ofSize: 11.5, weight: weight)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: font ?? NSFont.systemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: NSColor.white,
+            .font: labelFont,
+            .foregroundColor: foreground,
         ]
         let size = (title as NSString).size(withAttributes: attrs)
         let point = NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2 - 0.5)
@@ -1006,14 +1054,58 @@ private final class PillButton: NSButton {
     }
 }
 
-/// Draws the card body background + downward popover arrow pointing at the selected card,
-/// while clipping inner subviews cleanly to the rounded card rectangle.
+/// Color swatch with a checkerboard backing so semi-transparent RGBA colors stay clearly visible.
+private final class SwatchPreviewView: NSView {
+    var swatchColor: NSColor = .clear { didSet { needsDisplay = true } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if swatchColor.alphaComponent < 0.999 {
+            let tile: CGFloat = 6
+            let light = NSColor.labelColor.withAlphaComponent(0.04)
+            let dark = NSColor.labelColor.withAlphaComponent(0.12)
+            let cols = Int(ceil(bounds.width / tile))
+            let rows = Int(ceil(bounds.height / tile))
+            for r in 0..<rows {
+                for c in 0..<cols {
+                    ((r + c).isMultiple(of: 2) ? dark : light).setFill()
+                    NSRect(x: CGFloat(c) * tile, y: CGFloat(r) * tile, width: tile, height: tile).fill()
+                }
+            }
+        }
+        swatchColor.setFill()
+        bounds.fill()
+
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let border = NSColor.labelColor.withAlphaComponent(increaseContrast ? 0.32 : 0.14)
+        border.setStroke()
+        let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7.5, yRadius: 7.5)
+        outline.lineWidth = increaseContrast ? 1.0 : 0.5
+        outline.stroke()
+    }
+}
+
+/// Draws the continuous-corner card surface + downward popover arrow pointing at the selected card,
+/// keeping outer border curvature 100% identical to the inner clipped `.continuous` container.
 private final class PopoverBubbleView: NSView {
     let containerView = NSView()
+    private let arrowBridge = ArrowBridgeView()
     let cornerRadius: CGFloat
     let arrowHeight: CGFloat
     var arrowX: CGFloat = 124 {
-        didSet { needsDisplay = true }
+        didSet {
+            layoutBridge()
+            needsDisplay = true
+        }
     }
 
     init(cornerRadius: CGFloat, arrowHeight: CGFloat) {
@@ -1026,71 +1118,96 @@ private final class PopoverBubbleView: NSView {
         containerView.layer?.cornerCurve = .continuous
         containerView.layer?.masksToBounds = true
         addSubview(containerView)
+        addSubview(arrowBridge)
+        refreshAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var isOpaque: Bool { false }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let fill: NSColor = dark
-            ? NSColor(srgbRed: 0.16, green: 0.165, blue: 0.185, alpha: 0.98)
-            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.98)
-        let stroke: NSColor = dark
-            ? NSColor.white.withAlphaComponent(0.20)
-            : NSColor.black.withAlphaComponent(0.12)
-
-        let cardRect = NSRect(
-            x: 0.5,
-            y: arrowHeight,
-            width: max(20, bounds.width - 1),
-            height: max(20, bounds.height - arrowHeight - 0.5)
-        )
-        let path = bubblePath(cardRect: cardRect)
-        fill.setFill()
-        path.fill()
-        stroke.setStroke()
-        path.lineWidth = 1
-        path.stroke()
+    override func layout() {
+        super.layout()
+        layoutBridge()
     }
 
-    private func bubblePath(cardRect: NSRect) -> NSBezierPath {
-        let r = cornerRadius
-        let halfArrow: CGFloat = 8.5
-        let cx = min(max(arrowX, cardRect.minX + r + halfArrow + 2), cardRect.maxX - r - halfArrow - 2)
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
 
-        let path = NSBezierPath()
-        // Start on bottom edge to the left of the arrow
-        path.move(to: NSPoint(x: cardRect.minX + r, y: cardRect.minY))
-        path.line(to: NSPoint(x: cx - halfArrow, y: cardRect.minY))
-        path.line(to: NSPoint(x: cx, y: 0.5))
-        path.line(to: NSPoint(x: cx + halfArrow, y: cardRect.minY))
-        path.line(to: NSPoint(x: cardRect.maxX - r, y: cardRect.minY))
-        // Bottom-right corner
-        path.appendArc(
-            withCenter: NSPoint(x: cardRect.maxX - r, y: cardRect.minY + r),
-            radius: r, startAngle: 270, endAngle: 360
-        )
-        // Right edge & top-right corner
-        path.line(to: NSPoint(x: cardRect.maxX, y: cardRect.maxY - r))
-        path.appendArc(
-            withCenter: NSPoint(x: cardRect.maxX - r, y: cardRect.maxY - r),
-            radius: r, startAngle: 0, endAngle: 90
-        )
-        // Top edge & top-left corner
-        path.line(to: NSPoint(x: cardRect.minX + r, y: cardRect.maxY))
-        path.appendArc(
-            withCenter: NSPoint(x: cardRect.minX + r, y: cardRect.maxY - r),
-            radius: r, startAngle: 90, endAngle: 180
-        )
-        // Left edge & bottom-left corner
-        path.line(to: NSPoint(x: cardRect.minX, y: cardRect.minY + r))
-        path.appendArc(
-            withCenter: NSPoint(x: cardRect.minX + r, y: cardRect.minY + r),
-            radius: r, startAngle: 180, endAngle: 270
-        )
-        path.close()
-        return path
+    private func layoutBridge() {
+        let halfArrow: CGFloat = 8.5
+        let cx = min(max(arrowX, cornerRadius + halfArrow + 2), bounds.width - cornerRadius - halfArrow - 2)
+        arrowBridge.frame = NSRect(x: cx - halfArrow + 0.75, y: arrowHeight - 0.5, width: (halfArrow - 0.75) * 2, height: 2.0)
+    }
+
+    func refreshAppearance() {
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let fill = surfaceFill(dark: dark, reduceTransparency: reduceTransparency)
+            let stroke = surfaceStroke(dark: dark, increaseContrast: increaseContrast)
+            containerView.layer?.backgroundColor = fill.cgColor
+            containerView.layer?.borderWidth = increaseContrast ? 1.0 : 0.5
+            containerView.layer?.borderColor = stroke.cgColor
+            arrowBridge.layer?.backgroundColor = fill.cgColor
+        }
+        CATransaction.commit()
+        layoutBridge()
+        needsDisplay = true
+    }
+
+    private final class ArrowBridgeView: NSView {
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private func surfaceFill(dark: Bool, reduceTransparency: Bool) -> NSColor {
+        let alpha: CGFloat = reduceTransparency ? 1.0 : 0.98
+        return dark
+            ? NSColor(srgbRed: 0.16, green: 0.165, blue: 0.185, alpha: alpha)
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: alpha)
+    }
+
+    private func surfaceStroke(dark: Bool, increaseContrast: Bool) -> NSColor {
+        dark
+            ? NSColor.white.withAlphaComponent(increaseContrast ? 0.36 : 0.18)
+            : NSColor.black.withAlphaComponent(increaseContrast ? 0.28 : 0.12)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let fill = surfaceFill(dark: dark, reduceTransparency: reduceTransparency)
+        let stroke = surfaceStroke(dark: dark, increaseContrast: increaseContrast)
+
+        // Draw the downward arrow seamlessly meeting the continuous-corner container's bottom edge.
+        let halfArrow: CGFloat = 8.5
+        let cx = min(max(arrowX, cornerRadius + halfArrow + 2), bounds.width - cornerRadius - halfArrow - 2)
+        let baseY = arrowHeight + 1.0
+        let arrow = NSBezierPath()
+        arrow.move(to: NSPoint(x: cx - halfArrow, y: baseY))
+        arrow.line(to: NSPoint(x: cx, y: 0.5))
+        arrow.line(to: NSPoint(x: cx + halfArrow, y: baseY))
+        arrow.close()
+        fill.setFill()
+        arrow.fill()
+
+        let edges = NSBezierPath()
+        edges.move(to: NSPoint(x: cx - halfArrow, y: arrowHeight))
+        edges.line(to: NSPoint(x: cx, y: 0.5))
+        edges.line(to: NSPoint(x: cx + halfArrow, y: arrowHeight))
+        stroke.setStroke()
+        edges.lineWidth = increaseContrast ? 1.0 : 0.75
+        edges.stroke()
     }
 }
