@@ -32,7 +32,29 @@ for file in "${artifacts[@]}"; do
     fi
 done
 
+# Imports a PKCS#12 identity into a throwaway keychain and sets $identity to its
+# SHA-1 hash. Usage: import_identity <p12 path> <p12 password> <name pattern>
+import_identity() {
+    keychain="$work/signing.keychain-db"
+    local password
+    password="$(openssl rand -hex 24)"
+    security create-keychain -p "$password" "$keychain"
+    security unlock-keychain -p "$password" "$keychain"
+    security import "$1" -k "$keychain" -P "$2" -T /usr/bin/codesign >/dev/null
+    security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+    # Self-signed certificates are untrusted, so list all identities instead of
+    # valid ones only; codesign accepts them by hash.
+    identity="$(security find-identity -p codesigning "$keychain" |
+        awk -v pattern="$3" '$0 ~ pattern {print $2; exit}')"
+}
+
+# Signing modes:
+#   developer-id  Apple Developer ID + notarization (opens without warnings).
+#   self-signed   Stable certificate from CLIPDECK_SIGNING_CERTIFICATE_*; users approve
+#                 the first launch once, and Accessibility grants survive updates.
+#   adhoc         No certificate; Accessibility must be re-granted after each update.
 identity="-"
+signing="adhoc"
 if [[ -n "${APPLE_CERTIFICATE_BASE64:-}${APPLE_CERTIFICATE_PASSWORD:-}${APPLE_NOTARY_KEY_BASE64:-}${APPLE_NOTARY_KEY_ID:-}${APPLE_NOTARY_ISSUER_ID:-}" ]]; then
     : "${APPLE_CERTIFICATE_BASE64:?Set the Developer ID Application PKCS#12 certificate}"
     : "${APPLE_CERTIFICATE_PASSWORD:?Set the PKCS#12 password}"
@@ -45,18 +67,27 @@ if [[ -n "${APPLE_CERTIFICATE_BASE64:-}${APPLE_CERTIFICATE_PASSWORD:-}${APPLE_NO
         printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 -D > "$work/certificate.p12"
         printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 -D > "$work/notary.p8"
     )
-    keychain="$work/signing.keychain-db"
-    password="$(openssl rand -hex 24)"
-    security create-keychain -p "$password" "$keychain"
-    security unlock-keychain -p "$password" "$keychain"
-    security import "$work/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-    security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
-    identity="$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application:/ {print $2}')"
+    import_identity "$work/certificate.p12" "$APPLE_CERTIFICATE_PASSWORD" '"Developer ID Application:'
     if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
         echo "Expected one valid Developer ID Application identity in the certificate." >&2
         exit 1
     fi
+    signing="developer-id"
+elif [[ -n "${CLIPDECK_SIGNING_CERTIFICATE_BASE64:-}${CLIPDECK_SIGNING_CERTIFICATE_PASSWORD:-}" ]]; then
+    : "${CLIPDECK_SIGNING_CERTIFICATE_BASE64:?Set the self-signed PKCS#12 certificate (Scripts/create-release-certificate.sh)}"
+    : "${CLIPDECK_SIGNING_CERTIFICATE_PASSWORD:?Set the self-signed PKCS#12 password}"
+    (
+        umask 077
+        printf '%s' "$CLIPDECK_SIGNING_CERTIFICATE_BASE64" | base64 -D > "$work/certificate.p12"
+    )
+    import_identity "$work/certificate.p12" "$CLIPDECK_SIGNING_CERTIFICATE_PASSWORD" '"'
+    if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+        echo "Expected a code-signing identity in CLIPDECK_SIGNING_CERTIFICATE_BASE64." >&2
+        exit 1
+    fi
+    signing="self-signed"
 fi
+echo "==> Signing mode: $signing"
 
 minimum_system="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Resources/Info.plist)"
 executables=()
@@ -77,6 +108,7 @@ CLIPDECK_VERSION="${version%%-*}" \
 CLIPDECK_BUILD_NUMBER="${CLIPDECK_BUILD_NUMBER:-1}" \
 CLIPDECK_SIGNING_IDENTITY="$identity" \
 CLIPDECK_SIGNING_KEYCHAIN="$keychain" \
+CLIPDECK_HARDENED_RUNTIME="$([[ "$signing" == developer-id ]] && echo 1 || true)" \
     Scripts/build-app.sh release
 app="$work/staging/ClipDeck.app"
 
@@ -84,7 +116,7 @@ notarize() {
     xcrun notarytool submit "$1" --key "$work/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" \
         --issuer "$APPLE_NOTARY_ISSUER_ID" --wait --timeout 20m
 }
-if [[ "$identity" != "-" ]]; then
+if [[ "$signing" == developer-id ]]; then
     ditto -c -k --sequesterRsrc --keepParent "$app" "$work/notary.zip"
     notarize "$work/notary.zip"
     xcrun stapler staple "$app"
@@ -96,7 +128,7 @@ ditto -c -k --sequesterRsrc --keepParent "$app" "$work/assets/$name.zip"
 ln -s /Applications "$work/staging/Applications"
 hdiutil create -volname ClipDeck -fs HFS+ -srcfolder "$work/staging" -format UDZO "$work/assets/$name.dmg"
 notarized=false
-if [[ "$identity" != "-" ]]; then
+if [[ "$signing" == developer-id ]]; then
     codesign --timestamp --keychain "$keychain" --sign "$identity" "$work/assets/$name.dmg"
     notarize "$work/assets/$name.dmg"
     xcrun stapler staple "$work/assets/$name.dmg"
@@ -109,6 +141,6 @@ cd "$work/assets"
 shasum -a 256 "$name.dmg" "$name.zip" > SHA256SUMS
 mv "${artifacts[@]}" "$output/"
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    printf 'notarized=%s\n' "$notarized" >> "$GITHUB_OUTPUT"
+    printf 'notarized=%s\nsigning=%s\n' "$notarized" "$signing" >> "$GITHUB_OUTPUT"
 fi
 printf 'Release assets written to %s\n' "$output"

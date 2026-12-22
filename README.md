@@ -1,4 +1,16 @@
+<div align="center">
+
 # ClipDeck
+
+**原生 macOS 剪贴板历史管理工具 · 按 ⇧⌘V 随时唤起**
+
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white)
+![Universal](https://img.shields.io/badge/Apple%20芯片%20%2B%20Intel-Universal-4c8bf5)
+![Swift](https://img.shields.io/badge/Swift-原生-F05138?logo=swift&logoColor=white)
+
+[下载](https://github.com/xiaoyx1107/clipboard-manager/releases) · [安装](#安装) · [快捷键](#快捷键) · [从源码构建](#从源码构建)
+
+</div>
 
 ClipDeck 是一个原生 macOS 剪贴板历史管理工具。按 **⇧⌘V** 在屏幕底部唤起卡片面板，不抢夺当前应用焦点，支持中英文全文检索、卡片正上方快速预览与原地编辑、多收藏夹分组以及顺序粘贴队列。
 
@@ -45,24 +57,71 @@ ClipDeck 是一个原生 macOS 剪贴板历史管理工具。按 **⇧⌘V** 在
 | `⌘,` / `⌘/` | 打开设置窗口 / 显示快捷键一览 |
 | `Esc` / `⌘W` | 依次关闭浮窗 → 清空搜索词 → 收起主面板 |
 
-## 下载与安装
+## 安装
 
-在 [Releases](https://github.com/xiaoyx1107/clipboard-manager/releases) 下载 DMG，将 **ClipDeck** 拖入「应用程序」（ZIP 为备用下载）。两个安装包均为支持 Apple 芯片和 Intel Mac 的 Universal 应用，最低系统要求为 **macOS 14（Sonoma）**。仓库为私有时，下载需要仓库读取权限。
+1. 在 [Releases](https://github.com/xiaoyx1107/clipboard-manager/releases) 下载 `ClipDeck-<版本>-macOS.dmg`（ZIP 为备用）。
+2. 打开 DMG，把 **ClipDeck** 拖进「应用程序」。
+3. 第一次打开时按下方说明放行一次。
 
-如需核对安装包完整性，可在同一目录下保存安装包与对应的 `SHA256SUMS` 并运行：
+安装包是 Universal 应用，同时支持 Apple 芯片和 Intel Mac，需要 **macOS 14（Sonoma）** 或更高版本。
 
-~~~bash
+### 首次打开
+
+ClipDeck 是个人开发的项目，没有加入付费的 Apple 开发者计划，所以安装包没有经过 Apple 公证。第一次打开时 macOS 会提示「Apple 无法验证 ClipDeck 是否包含恶意软件」，用下面任一方式放行一次，以后就能正常打开。
+
+**方式一：系统设置**
+
+1. 双击打开 ClipDeck，弹出提示后点「完成」。
+2. 打开「系统设置 → 隐私与安全性」，滚动到「安全性」一栏。
+3. 点击 ClipDeck 旁边的「仍要打开」，输入密码或验证 Touch ID。
+
+> [!TIP]
+> macOS 14 上也可以在「应用程序」里右键点击 ClipDeck，选择「打开」。
+
+**方式二：终端命令**
+
+如果提示「已损坏，无法打开」，或者找不到「仍要打开」按钮，在终端运行：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/ClipDeck.app
+```
+
+这条命令只会移除 macOS 给下载文件加上的「来自互联网」标记，不会改动应用本身。
+
+<details>
+<summary>校验安装包完整性</summary>
+
+<br>
+
+把安装包和同一版本的 `SHA256SUMS` 放在同一目录下，运行：
+
+```bash
 grep '\.dmg$' SHA256SUMS | shasum -a 256 -c
-~~~
+```
 
-### 权限与本地数据
+</details>
 
-- **辅助功能权限**：仅在向目标应用自动模拟 `⌘V` 粘贴以及监听外部 `⌘V` 推进粘贴队列时需要。未授权时会自动降级为「仅写入剪贴板」，可手动按 `⌘V` 粘贴，也可在「设置 → 权限」中随时前往系统设置开启。
-- **纯本地存储**：所有剪贴板元数据、FTS5 索引与外置文件均保存在本机 `~/Library/Application Support/ClipDeck/` 下，无联网传输或第三方统计。
+### 权限与隐私
 
-## 架构与本地构建
+- **辅助功能权限**：只在自动模拟 `⌘V` 粘贴、以及监听 `⌘V` 推进粘贴队列时需要。未授权时会降级为「仅写入剪贴板」，手动按 `⌘V` 粘贴即可；也可以在「设置 → 权限」中前往系统设置开启。
+- **更新后自动粘贴失效**：如果更新后辅助功能开关显示已开启，但自动粘贴不起作用，到「系统设置 → 隐私与安全性 → 辅助功能」中选中 ClipDeck，点 **−** 移除后重新添加即可。
+- **纯本地存储**：剪贴板数据、搜索索引和外置文件都保存在本机 `~/Library/Application Support/ClipDeck/`，不联网，也没有第三方统计。
 
-工程基于 Swift Package Manager 构建，无第三方依赖，仅安装 macOS Command Line Tools 即可完成编译与测试：
+## 从源码构建
+
+自己构建的应用不带「来自互联网」标记，打开时不会被系统拦截。需要先安装 Xcode Command Line Tools（`xcode-select --install`）：
+
+```bash
+git clone https://github.com/xiaoyx1107/clipboard-manager.git
+cd clipboard-manager
+Scripts/setup-local-signing.sh   # 只需运行一次，重新构建后不用再授权辅助功能
+Scripts/build-app.sh
+mv ClipDeck.app /Applications/
+```
+
+## 开发
+
+工程基于 Swift Package Manager，无第三方依赖：
 
 - `Sources/AppStorage`：CoreData 编程式模型、外置大文件去重存储（`PayloadStore`）、SQLite FTS5 中英文全文索引与历史留存裁剪。
 - `Sources/AppCore`：剪贴板轮询分类与隐私排除规则、Carbon 全局快捷键管理、粘贴队列状态机（`StackEngine`）与 `CGEvent` 粘贴注入服务。
@@ -70,44 +129,10 @@ grep '\.dmg$' SHA256SUMS | shasum -a 256 -c
 - `Sources/ClipDeck`：应用生命周期入口与菜单栏状态项。
 - `Tests/ClipDeckChecks`：使用临时目录与独立剪贴板实例的自动化回归检查套件。
 
-常用开发与发布命令：
+运行回归检查：
 
-- 运行回归检查（去重、中英文检索、外置大文件、多收藏夹、清理策略、粘贴队列与预览浮窗，发布流水线在打包前会执行同一检查）：
+```bash
+swift run -c release ClipDeckChecks
+```
 
-  ~~~bash
-  swift run -c release ClipDeckChecks
-  ~~~
-
-- 本地构建并签名生成 `ClipDeck.app`：
-
-  ~~~bash
-  Scripts/build-app.sh
-  ~~~
-
-- 在 GitHub Actions 的 **Release ClipDeck** 中手动触发（`workflow_dispatch`）并输入版本号，可预先生成可下载的构建产物。
-- 在包含发布工作流的提交上推送版本标签，会自动构建 Universal 应用、校验产物并发布 GitHub Release（常用标签如 `v0.1.0`、`v0.1.0-rc.9`、`v0.2.0-beta.1`）：
-
-  ~~~bash
-  git tag -a v0.1.0-rc.9 -m "ClipDeck v0.1.0-rc.9"
-  git push origin refs/tags/v0.1.0-rc.9
-  ~~~
-
-- 本地生成与流水线同格式的 DMG / ZIP / SHA256SUMS 产物：
-
-  ~~~bash
-  Scripts/package-release.sh v0.1.0-rc.9 "$(mktemp -d)"
-  ~~~
-
-### macOS 签名与公证
-
-未配置 Apple 凭据时，流水线会打包临时签名版本并在 GitHub 标记为预发布。正式发行需在仓库 **Settings → Secrets and variables → Actions** 中配置以下凭据：
-
-| Secret | 内容 |
-| --- | --- |
-| `APPLE_CERTIFICATE_BASE64` | 包含私钥的 Developer ID Application 证书（`.p12`），以 Base64 编码 |
-| `APPLE_CERTIFICATE_PASSWORD` | `.p12` 的导出密码 |
-| `APPLE_NOTARY_KEY_BASE64` | 可用于公证的 App Store Connect 团队 API 密钥（`.p8`），以 Base64 编码 |
-| `APPLE_NOTARY_KEY_ID` | API 密钥 ID |
-| `APPLE_NOTARY_ISSUER_ID` | API 发行者 ID |
-
-配置完成后，流水线会为应用和 DMG 正式签名并附上公证票据（Notarization Staple）。带后缀的版本标签仍会标为预发布，正式版本使用 `vMAJOR.MINOR.PATCH` 格式。
+打包、发布与可选的 Apple 签名配置见 [docs/RELEASING.md](docs/RELEASING.md)。

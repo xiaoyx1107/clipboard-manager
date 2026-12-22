@@ -42,7 +42,9 @@ if [[ -z "$identity" ]]; then
     fi
 fi
 sign_args=(--force --sign "$identity")
-if [[ "$identity" != "-" && "$identity" != "$local_identity" ]]; then
+# Hardened runtime and secure timestamps are only meaningful for Developer ID builds
+# that get notarized; self-signed and ad-hoc builds skip them.
+if [[ -n "${CLIPDECK_HARDENED_RUNTIME:-}" || "$identity" == "Developer ID Application:"* ]]; then
     sign_args+=(--options runtime --timestamp)
 fi
 if [[ -n "${CLIPDECK_SIGNING_KEYCHAIN:-}" ]]; then
