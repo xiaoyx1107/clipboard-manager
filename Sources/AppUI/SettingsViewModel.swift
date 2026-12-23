@@ -14,6 +14,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
     case privacy
     case collections
     case permissions
+    case updates
 
     public var id: String { rawValue }
 
@@ -24,6 +25,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .privacy: return "历史与隐私"
         case .collections: return "收藏夹"
         case .permissions: return "权限"
+        case .updates: return "更新"
         }
     }
 
@@ -34,6 +36,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .privacy: return "hand.raised"
         case .collections: return "pin"
         case .permissions: return "lock.shield"
+        case .updates: return "arrow.down.circle"
         }
     }
 
@@ -44,6 +47,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .privacy: return 460
         case .collections: return 360
         case .permissions: return 190
+        case .updates: return 430
         }
     }
 }
@@ -89,6 +93,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var newPinboardName = ""
     @Published public private(set) var pinboards: [CollectionDTO] = []
     @Published public var pinboardDrafts: [UUID: String] = [:]
+    public let pinboardReorder = CollectionReorderState(spacing: 0, fallbackSize: 38)
     @Published public private(set) var isAccessibilityGranted: Bool
     @Published public private(set) var excludedApps: [ExcludedAppRow] = []
 
@@ -325,6 +330,14 @@ public final class SettingsViewModel: ObservableObject {
     /// History items are kept; only the board and its pins are removed.
     public func deletePinboard(id: UUID) {
         environment.collections.delete(id: id)
+    }
+
+    public func reorderPinboards(orderedIDs: [UUID]) {
+        environment.collections.reorder(orderedIDs: orderedIDs)
+    }
+
+    public func movePinboard(id: UUID, by delta: Int) {
+        environment.collections.move(id: id, by: delta)
     }
 
     // MARK: - Inline Hotkey Recording

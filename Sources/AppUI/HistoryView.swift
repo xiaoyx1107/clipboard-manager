@@ -11,6 +11,9 @@ public struct HistoryView: View {
     @ObservedObject private var stack: StackEngine
     @ObservedObject private var recording: RecordingState
     @ObservedObject private var preferences: PanelPreferences
+    @ObservedObject private var collectionsController: CollectionsController
+    @ObservedObject private var tabReorder: CollectionReorderState
+    @ObservedObject private var updater: UpdateService
     @ObservedObject private var accessibility = DisplayAccessibilityState.shared
     let panelController: PanelController
 
@@ -26,6 +29,9 @@ public struct HistoryView: View {
         self.stack = viewModel.environment.stack
         self.recording = viewModel.environment.recording
         self.preferences = viewModel.environment.preferences
+        self.collectionsController = viewModel.environment.collections
+        self.tabReorder = viewModel.tabReorder
+        self.updater = viewModel.environment.updater
         self.panelController = panelController
     }
 
@@ -300,26 +306,82 @@ public struct HistoryView: View {
     }
 
     private var tabRow: some View {
-        HStack(spacing: 4) {
+        let allCollections = collectionsController.collections
+        let orderedCollections = tabReorder.orderedCollections(from: allCollections)
+        return HStack(spacing: 4) {
             tab(title: "剪贴板", systemImage: "clock.arrow.circlepath", tint: nil, id: nil)
-            ForEach(Array(viewModel.collections.enumerated()), id: \.element.id) { index, collection in
-                tab(title: collection.name, systemImage: nil, tint: Self.tints[index % Self.tints.count], id: collection.id)
-                    .contextMenu {
-                        Button("重命名…") { viewModel.promptRename(collection: collection) }
-                        Button("删除收藏夹…", role: .destructive) {
-                            viewModel.confirmDelete(collection: collection)
-                        }
+            if !orderedCollections.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(orderedCollections) { collection in
+                        let isDragging = tabReorder.draggingID == collection.id
+                        let tint = CollectionsController.dotColor(for: collection, in: allCollections)
+                        let persistedIndex = allCollections.firstIndex(where: { $0.id == collection.id }) ?? 0
+                        tab(title: collection.name, systemImage: nil, tint: tint, id: collection.id)
+                            .background(
+                                AxisSizeReporter(axis: .horizontal) { width in
+                                    tabReorder.updateSize(width, for: collection.id)
+                                }
+                            )
+                            .scaleEffect(isDragging && !accessibility.reduceMotion ? 1.04 : 1.0)
+                            .shadow(
+                                color: Color.black.opacity(isDragging ? 0.22 : 0),
+                                radius: isDragging ? 6 : 0,
+                                y: isDragging ? 2 : 0
+                            )
+                            .offset(x: isDragging ? tabReorder.dragOffset : 0)
+                            .transaction { transaction in
+                                if isDragging { transaction.animation = nil }
+                            }
+                            .zIndex(isDragging ? 10 : 0)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 6, coordinateSpace: .named("collectionTabs"))
+                                    .onChanged { value in
+                                        tabReorder.updateDrag(
+                                            id: collection.id,
+                                            translation: value.translation.width,
+                                            currentIDs: allCollections.map(\.id)
+                                        )
+                                    }
+                                    .onEnded { _ in
+                                        tabReorder.endDrag { orderedIDs in
+                                            viewModel.reorderCollections(orderedIDs: orderedIDs)
+                                        }
+                                    }
+                            )
+                            .help(allCollections.count > 1 ? "\(collection.name)（左右拖动可调整顺序）" : collection.name)
+                            .contextMenu {
+                                Button("重命名…") { viewModel.promptRename(collection: collection) }
+                                if allCollections.count > 1 {
+                                    Divider()
+                                    Button("左移") { viewModel.moveCollection(id: collection.id, by: -1) }
+                                        .disabled(persistedIndex == 0)
+                                    Button("右移") { viewModel.moveCollection(id: collection.id, by: 1) }
+                                        .disabled(persistedIndex == allCollections.count - 1)
+                                }
+                                Divider()
+                                Button("删除收藏夹…", role: .destructive) {
+                                    viewModel.confirmDelete(collection: collection)
+                                }
+                            }
+                            .accessibilityAction(named: "左移") {
+                                viewModel.moveCollection(id: collection.id, by: -1)
+                            }
+                            .accessibilityAction(named: "右移") {
+                                viewModel.moveCollection(id: collection.id, by: 1)
+                            }
                     }
+                }
+                .coordinateSpace(name: "collectionTabs")
+                .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.2), value: tabReorder.displayOrder)
+                .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.16), value: tabReorder.draggingID)
             }
         }
     }
 
-    /// Accent colours for the dot in front of each collection tab.
-    private static let tints: [Color] = [.red, .orange, .green, .blue, .purple, .pink]
-
     private func tab(title: String, systemImage: String?, tint: Color?, id: UUID?) -> some View {
         let active = viewModel.activeCollectionID == id
         return Button {
+            if id != nil, tabReorder.consumeSuppressedClick() { return }
             viewModel.activeCollectionID = id
             viewModel.refresh()
         } label: {
@@ -379,6 +441,9 @@ public struct HistoryView: View {
             Button("清空全部历史…", role: .destructive) { viewModel.confirmClearHistory() }
             Button("设置…") { viewModel.openSettingsHandler?() }
                 .keyboardShortcut(",", modifiers: .command)
+            if let update = updater.availableUpdate {
+                Button("有可用更新 (\(update.tagName))…") { viewModel.openUpdatesHandler?() }
+            }
             Divider()
             Button("快捷键一览…") { viewModel.showShortcutsPopover = true }
                 .keyboardShortcut("/", modifiers: .command)

@@ -14,11 +14,12 @@ public final class AppEnvironment {
     public let retention: RetentionScheduler
     public let preferences = PanelPreferences()
     public let collections: CollectionsController
+    public let updater: UpdateService
 
     /// Frontmost app captured when the panel opens or a text item is created; paste target.
     public var targetApp: NSRunningApplication?
 
-    public init(store: ClipStore) {
+    public init(store: ClipStore, updater: UpdateService? = nil) {
         self.store = store
         monitor = ClipboardMonitor(store: store)
         pasteService = PasteService(store: store, monitor: monitor)
@@ -28,5 +29,6 @@ public final class AppEnvironment {
         recording = RecordingState(monitor: monitor)
         retention = RetentionScheduler(store: store, monitor: monitor, stack: stack)
         collections = CollectionsController(store: store)
+        self.updater = updater ?? UpdateService()
     }
 }

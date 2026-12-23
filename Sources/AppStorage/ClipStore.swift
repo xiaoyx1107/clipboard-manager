@@ -306,33 +306,70 @@ public final class ClipStore {
 
     public func collections() -> [CollectionDTO] {
         let request = NSFetchRequest<NSManagedObject>(entityName: "Collection")
-        request.sortDescriptors = [NSSortDescriptor(key: "sortIndex", ascending: true)]
+        request.sortDescriptors = [
+            NSSortDescriptor(key: "sortIndex", ascending: true),
+            NSSortDescriptor(key: "createdAt", ascending: true),
+        ]
         return ((try? context.fetch(request)) ?? []).map { object in
             let items = object.value(forKey: "items") as? Set<NSManagedObject>
             return CollectionDTO(
                 id: object.value(forKey: "id") as? UUID ?? UUID(),
                 name: object.value(forKey: "name") as? String ?? "",
-                itemCount: items?.count ?? 0
+                itemCount: items?.count ?? 0,
+                createdAt: object.value(forKey: "createdAt") as? Date ?? .distantPast
             )
         }
     }
 
     @discardableResult
     public func createCollection(name: String) -> CollectionDTO {
+        let existing = fetchAllCollections()
+        let nextSortIndex = (existing.compactMap { ($0.value(forKey: "sortIndex") as? NSNumber)?.int32Value }.max() ?? -1) + 1
         let object = NSEntityDescription.insertNewObject(forEntityName: "Collection", into: context)
         let id = UUID()
+        let now = Date()
         object.setValue(id, forKey: "id")
         object.setValue(name, forKey: "name")
-        object.setValue(Int32(collections().count), forKey: "sortIndex")
-        object.setValue(Date(), forKey: "createdAt")
-        try? context.save()
-        return CollectionDTO(id: id, name: name, itemCount: 0)
+        object.setValue(nextSortIndex, forKey: "sortIndex")
+        object.setValue(now, forKey: "createdAt")
+        do { try context.save() } catch { context.rollback() }
+        return CollectionDTO(id: id, name: name, itemCount: 0, createdAt: now)
     }
 
     public func renameCollection(id: UUID, name: String) {
         guard let object = fetchCollection(id: id) else { return }
         object.setValue(name, forKey: "name")
-        try? context.save()
+        do { try context.save() } catch { context.rollback() }
+    }
+
+    /// Persists a custom collection ordering. Any existing collections omitted from
+    /// `orderedIDs` retain their relative order at the end.
+    public func reorderCollections(orderedIDs: [UUID]) {
+        let existing = fetchAllCollections()
+        guard !existing.isEmpty else { return }
+        var rank: [UUID: Int] = [:]
+        for id in orderedIDs where rank[id] == nil {
+            rank[id] = rank.count
+        }
+        let ordered = existing.enumerated().sorted { lhs, rhs in
+            let lhsID = lhs.element.value(forKey: "id") as? UUID
+            let rhsID = rhs.element.value(forKey: "id") as? UUID
+            let lhsRank = lhsID.flatMap { rank[$0] } ?? (rank.count + lhs.offset)
+            let rhsRank = rhsID.flatMap { rank[$0] } ?? (rank.count + rhs.offset)
+            return lhsRank < rhsRank
+        }.map(\.element)
+
+        var changed = false
+        for (index, object) in ordered.enumerated() {
+            let target = Int32(index)
+            let current = (object.value(forKey: "sortIndex") as? NSNumber)?.int32Value
+            if current != target {
+                object.setValue(target, forKey: "sortIndex")
+                changed = true
+            }
+        }
+        guard changed else { return }
+        do { try context.save() } catch { context.rollback() }
     }
 
     /// Deleting a collection never deletes the underlying history items (cascade
@@ -340,7 +377,14 @@ public final class ClipStore {
     public func deleteCollection(id: UUID) {
         guard let object = fetchCollection(id: id) else { return }
         context.delete(object)
-        try? context.save()
+        let remaining = fetchAllCollections().filter { $0 !== object }
+        for (index, item) in remaining.enumerated() {
+            let target = Int32(index)
+            if (item.value(forKey: "sortIndex") as? NSNumber)?.int32Value != target {
+                item.setValue(target, forKey: "sortIndex")
+            }
+        }
+        do { try context.save() } catch { context.rollback() }
     }
 
     /// Idempotent pin.
@@ -460,6 +504,15 @@ public final class ClipStore {
         request.predicate = NSPredicate(format: "id == %@", id as CVarArg)
         request.fetchLimit = 1
         return try? context.fetch(request).first
+    }
+
+    private func fetchAllCollections() -> [NSManagedObject] {
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Collection")
+        request.sortDescriptors = [
+            NSSortDescriptor(key: "sortIndex", ascending: true),
+            NSSortDescriptor(key: "createdAt", ascending: true),
+        ]
+        return ((try? context.fetch(request)) ?? []).filter { !$0.isDeleted }
     }
 
     private func index(object: NSManagedObject, inserting: Bool = false, text: String? = nil) {

@@ -24,6 +24,11 @@ cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 if [[ -n "${CLIPDECK_VERSION:-}" ]]; then
     plutil -replace CFBundleShortVersionString -string "$CLIPDECK_VERSION" "$APP/Contents/Info.plist"
 fi
+if [[ -n "${CLIPDECK_RELEASE_VERSION:-}" ]]; then
+    plutil -replace ClipDeckReleaseVersion -string "$CLIPDECK_RELEASE_VERSION" "$APP/Contents/Info.plist"
+elif [[ -n "${CLIPDECK_VERSION:-}" ]]; then
+    plutil -replace ClipDeckReleaseVersion -string "$CLIPDECK_VERSION" "$APP/Contents/Info.plist"
+fi
 if [[ -n "${CLIPDECK_BUILD_NUMBER:-}" ]]; then
     plutil -replace CFBundleVersion -string "$CLIPDECK_BUILD_NUMBER" "$APP/Contents/Info.plist"
 fi

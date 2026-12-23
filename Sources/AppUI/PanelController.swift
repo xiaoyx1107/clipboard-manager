@@ -183,6 +183,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
         guard panel.isVisible else { return }
         // Nonmodal popover saves any unsaved work on automatic dismissal (`popovers.md`).
         itemPopover?.close(restorePanelFocus: false, commitIfEditing: true)
+        viewModel.tabReorder.cancelDrag()
         viewModel.showShortcutsPopover = false
         viewModel.isPanelVisible = false
         animationToken += 1

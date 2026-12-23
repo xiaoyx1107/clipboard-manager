@@ -18,8 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var showPanelMenuItem: NSMenuItem?
     private var pauseMenuItem: NSMenuItem?
     private var pasteStackMenuItem: NSMenuItem?
+    private var updateMenuItem: NSMenuItem?
     private var recordingSubscription: AnyCancellable?
     private var stackSubscription: AnyCancellable?
+    private var updateSubscription: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -37,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             env.monitor.start()
             env.retention.applyNow()
             env.retention.startPeriodic()
+            env.updater.startPeriodicChecks()
 
             Task {
                 if await store.repairSearchIndex(), !viewModel.query.isEmpty {
@@ -47,11 +50,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             viewModel.previewHandler = { [weak self] item in self?.editor?.togglePreview(item: item) }
             viewModel.editHandler = { [weak self] item in self?.openEditor(for: item) }
             viewModel.openSettingsHandler = { [weak self] in self?.openSettings() }
+            viewModel.openUpdatesHandler = { [weak self] in self?.openUpdates() }
             recordingSubscription = env.recording.$isPaused.sink { [weak self] paused in
                 self?.updatePauseMenu(paused)
             }
             stackSubscription = env.stack.$items.sink { [weak self] items in
                 self?.updateStackIntegration(count: items.count)
+            }
+            updateSubscription = env.updater.$state.sink { [weak self] _ in
+                self?.refreshUpdateMenu()
             }
             settingsViewModel?.onHotkeyChanged = { [weak self] hotkey in
                 self?.registerHotkey(hotkey)
@@ -66,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setupStatusItem()
             updateStatusMenu()
             updateStackIntegration(count: env.stack.items.count)
+            refreshUpdateMenu()
         } catch {
             let alert = NSAlert()
             alert.alertStyle = .critical
@@ -105,6 +113,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         settings.keyEquivalentModifierMask = [.command]
 
+        let checkUpdates = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateMenuItem = checkUpdates
+
         let pause = NSMenuItem(title: "暂停记录", action: #selector(toggleRecording), keyEquivalent: "m")
         pause.keyEquivalentModifierMask = [.shift, .command]
         pauseMenuItem = pause
@@ -117,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pasteNext,
             newItem,
             settings,
+            checkUpdates,
             .separator(),
             pause,
             .separator(),
@@ -156,6 +168,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pauseMenuItem?.title = paused ? "恢复记录" : "暂停记录"
         pauseMenuItem?.state = .off
         statusItem?.button?.image = paused ? MenuBarIcon.paused : MenuBarIcon.recording
+    }
+
+    private func refreshUpdateMenu() {
+        if let update = environment?.updater.availableUpdate {
+            updateMenuItem?.title = "有可用更新 (\(update.tagName))…"
+        } else {
+            updateMenuItem?.title = "检查更新…"
+        }
     }
 
     // MARK: - Actions
@@ -198,15 +218,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openSettings() {
+        presentSettings(tab: nil)
+    }
+
+    private func openUpdates() {
+        presentSettings(tab: .updates)
+    }
+
+    @objc func checkForUpdates() {
+        presentSettings(tab: .updates)
+        guard let updater = environment?.updater else { return }
+        switch updater.state {
+        case .idle, .upToDate, .failed:
+            updater.checkForUpdates(userInitiated: true)
+        default:
+            break
+        }
+    }
+
+    private func presentSettings(tab: SettingsTab?) {
         guard let settingsViewModel else { return }
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(settings: settingsViewModel)
         }
-        settingsWindowController?.present()
+        settingsWindowController?.present(tab: tab)
     }
 
     @objc func quit() {
         NSApp.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        environment?.updater.cleanupOnTerminate()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

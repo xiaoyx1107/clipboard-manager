@@ -76,6 +76,7 @@ public final class HistoryViewModel: ObservableObject {
     }
 
     public let media = MediaLoader()
+    public let tabReorder = CollectionReorderState(spacing: 4, fallbackSize: 72)
 
     /// The search box is a bare icon until used; true shows the field.
     @Published public var searchExpanded = false
@@ -86,6 +87,8 @@ public final class HistoryViewModel: ObservableObject {
     public var editHandler: ((ClipItemDTO?) -> Void)?
     /// Opens the settings window; wired by the app delegate.
     public var openSettingsHandler: (() -> Void)?
+    /// Opens the settings window directly on the Updates tab; wired by the app delegate.
+    public var openUpdatesHandler: (() -> Void)?
     /// Wraps modal alerts so the non-activating panel does not auto-hide while an alert is open.
     var modalPresentationHandler: (((() -> Void)) -> Void)?
     /// True while the history panel is visible on screen.
@@ -433,6 +436,14 @@ public final class HistoryViewModel: ObservableObject {
     public func deleteActiveCollection() {
         guard let id = activeCollectionID else { return }
         environment.collections.delete(id: id)
+    }
+
+    public func reorderCollections(orderedIDs: [UUID]) {
+        environment.collections.reorder(orderedIDs: orderedIDs)
+    }
+
+    public func moveCollection(id: UUID, by delta: Int) {
+        environment.collections.move(id: id, by: delta)
     }
 
     /// True when any filter deviates from the default.

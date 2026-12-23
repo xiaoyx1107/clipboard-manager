@@ -115,10 +115,12 @@ public struct CollectionDTO: Identifiable, Hashable, Sendable {
     public let id: UUID
     public let name: String
     public let itemCount: Int
+    public let createdAt: Date
 
-    public init(id: UUID, name: String, itemCount: Int) {
+    public init(id: UUID, name: String, itemCount: Int, createdAt: Date = .distantPast) {
         self.id = id
         self.name = name
         self.itemCount = itemCount
+        self.createdAt = createdAt
     }
 }

@@ -407,6 +407,259 @@ struct HistoryChecks {
         scrollView.reflectScrolledClipView(scrollView.contentView)
         scrollMetrics.scrollToStart()
         check(scrollMetrics.currentOffset == 0, "scrollToStart resets horizontal scroll offset to leading edge")
+
+        try await runCollectionReorderAndUpdateChecks()
+    }
+
+    static func runCollectionReorderAndUpdateChecks() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Collection reordering persistence, delete+create sortIndex integrity, and stable dot colors.
+        let store = try ClipStore(directory: dir)
+        let c1 = store.createCollection(name: "工作")
+        let c2 = store.createCollection(name: "个人")
+        let c3 = store.createCollection(name: "代码")
+        let c4 = store.createCollection(name: "灵感")
+        check(store.collections().map(\.id) == [c1.id, c2.id, c3.id, c4.id],
+              "collections start in creation order")
+
+        let initialColors = store.collections()
+        let c3ColorBefore = CollectionsController.dotColor(for: c3, in: initialColors)
+
+        store.reorderCollections(orderedIDs: [c3.id, c1.id, c4.id, c2.id])
+        check(store.collections().map(\.id) == [c3.id, c1.id, c4.id, c2.id],
+              "reorderCollections updates sortIndex immediately")
+
+        // Verify persistence across a fresh ClipStore instance backed by the same SQLite file.
+        let reloadedStore = try ClipStore(directory: dir)
+        let reloaded = reloadedStore.collections()
+        check(reloaded.map(\.id) == [c3.id, c1.id, c4.id, c2.id],
+              "reordered collection sequence persists across store reload")
+        let c3ColorAfter = CollectionsController.dotColor(for: c3, in: reloaded)
+        check(c3ColorBefore == c3ColorAfter,
+              "collection dot color stays stable when reordered")
+
+        // Omitting an ID preserves omitted collections at the end instead of dropping them.
+        reloadedStore.reorderCollections(orderedIDs: [c2.id, c4.id])
+        check(reloadedStore.collections().map(\.id) == [c2.id, c4.id, c3.id, c1.id],
+              "partial reorderCollections preserves omitted collections in relative order")
+
+        // Deleting a middle collection and creating a new one appends cleanly without sortIndex collision.
+        reloadedStore.deleteCollection(id: c4.id)
+        let c5 = reloadedStore.createCollection(name: "新分组")
+        check(reloadedStore.collections().map(\.id) == [c2.id, c3.id, c1.id, c5.id],
+              "deleting middle collection then creating new one appends cleanly at end")
+
+        // CollectionsController.move clamps at bounds and moves incrementally.
+        let env = AppEnvironment(store: reloadedStore)
+        env.collections.move(id: c5.id, by: -2)
+        check(env.collections.collections.map(\.id) == [c2.id, c5.id, c3.id, c1.id],
+              "CollectionsController.move shifts collection left by delta")
+        env.collections.move(id: c2.id, by: -5)
+        check(env.collections.collections.map(\.id) == [c2.id, c5.id, c3.id, c1.id],
+              "CollectionsController.move clamps at leading boundary")
+
+        // 2. CollectionReorderState drag layout math (variable widths, zero ping-pong, fast jumps).
+        let dragState = CollectionReorderState(spacing: 4)
+        let idA = UUID()
+        let idB = UUID()
+        let idC = UUID()
+        let startIDs = [idA, idB, idC]
+        // Variable widths: narrow A (50), wide B (150), medium C (70).
+        dragState.updateSize(50, for: idA)
+        dragState.updateSize(150, for: idB)
+        dragState.updateSize(70, for: idC)
+
+        // B spans [54, 204] -> mid = 129. Dragging A (width 50) by +82 puts A at [82, 132] (> 129 + 2).
+        dragState.updateDrag(id: idA, translation: 82, currentIDs: startIDs)
+        check(dragState.displayOrder == [idB, idA, idC],
+              "narrow item swaps cleanly past wide neighbor midpoint")
+        // Staying at translation +82 must NOT ping-pong back to [idA, idB, idC].
+        dragState.updateDrag(id: idA, translation: 82, currentIDs: startIDs)
+        check(dragState.displayOrder == [idB, idA, idC],
+              "variable-width drag does not ping-pong after swap")
+        // Visual slot continuity: B is [0, 150], A slot is [154, 204], visualMin = 82 => dragOffset = -72.
+        check(abs(dragState.dragOffset - (-72)) < 0.01,
+              "dragOffset preserves continuous visual position across swap")
+
+        // Fast jump across C ([208, 278], mid 243) in one step.
+        dragState.updateDrag(id: idA, translation: 200, currentIDs: startIDs)
+        check(dragState.displayOrder == [idB, idC, idA],
+              "fast drag crosses multiple neighbors in one update")
+
+        var committedOrder: [UUID]?
+        dragState.endDrag { committedOrder = $0 }
+        check(committedOrder == [idB, idC, idA] && dragState.draggingID == nil,
+              "endDrag commits final order and clears active drag state")
+        check(dragState.consumeSuppressedClick() && !dragState.consumeSuppressedClick(),
+              "endDrag suppresses immediate post-drag click exactly once")
+
+        // 3. SemVer 2.0.0 AppVersion parsing & precedence.
+        let versions = [
+            "v0.1.0-alpha.1",
+            "v0.1.0-beta.2",
+            "v0.1.0-rc.2",
+            "v0.1.0-rc.10",
+            "0.1.0",
+            "v0.1.1-rc.1",
+            "v0.1.1",
+            "v0.2.0",
+            "v1.0.0",
+        ].compactMap(AppVersion.init)
+        check(versions.count == 9 && zip(versions, versions.dropFirst()).allSatisfy { $0 < $1 },
+              "AppVersion SemVer precedence orders numeric prereleases and stable releases accurately")
+        check(AppVersion("v0.2.0+build.42") == AppVersion("0.2.0"),
+              "AppVersion ignores SemVer build metadata for equality")
+        check(AppVersion("") == nil && AppVersion("invalid") == nil && AppVersion("v0.1.0-") == nil,
+              "AppVersion rejects malformed version strings")
+
+        // 4. GitHub Releases JSON parsing, release channel filtering, SHA-256 verification, and bundle checks.
+        let sampleReleasesJSON = Data("""
+        [
+          {
+            "tag_name": "v0.3.0-draft.1",
+            "name": "Draft Release",
+            "body": "Should be ignored",
+            "draft": true,
+            "prerelease": true,
+            "html_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/tag/v0.3.0-draft.1",
+            "published_at": "2026-12-23T12:00:00Z",
+            "assets": []
+          },
+          {
+            "tag_name": "v0.2.0-rc.1",
+            "name": "ClipDeck v0.2.0-rc.1",
+            "body": "Prerelease notes",
+            "draft": false,
+            "prerelease": true,
+            "html_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/tag/v0.2.0-rc.1",
+            "published_at": "2026-12-22T12:00:00Z",
+            "assets": [
+              {
+                "name": "ClipDeck-v0.2.0-rc.1-macOS.zip",
+                "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.2.0-rc.1/ClipDeck-v0.2.0-rc.1-macOS.zip",
+                "size": 8388608
+              },
+              {
+                "name": "ClipDeck-v0.2.0-rc.1-macOS.dmg",
+                "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.2.0-rc.1/ClipDeck-v0.2.0-rc.1-macOS.dmg",
+                "size": 9437184
+              },
+              {
+                "name": "SHA256SUMS",
+                "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.2.0-rc.1/SHA256SUMS",
+                "size": 192
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.1.1",
+            "name": "ClipDeck v0.1.1",
+            "body": "Stable bugfix release",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/tag/v0.1.1",
+            "published_at": "2026-12-20T08:30:00Z",
+            "assets": [
+              {
+                "name": "ClipDeck-v0.1.1-macOS.zip",
+                "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.1.1/ClipDeck-v0.1.1-macOS.zip",
+                "size": 8000000
+              },
+              {
+                "name": "SHA256SUMS",
+                "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.1.1/SHA256SUMS",
+                "size": 180
+              }
+            ]
+          }
+        ]
+        """.utf8)
+
+        let parsed = try UpdateService.parseGitHubReleases(data: sampleReleasesJSON)
+        check(parsed.count == 2 && parsed.allSatisfy { $0.tagName != "v0.3.0-draft.1" },
+              "parseGitHubReleases skips drafts and decodes valid releases")
+        check(parsed.first?.supportsInAppInstall == true && parsed.first?.dmgAsset != nil,
+              "parseGitHubReleases extracts zip, dmg, and SHA256SUMS assets")
+
+        let stableSelection = UpdateService.selectLatestRelease(
+            from: parsed,
+            currentVersion: AppVersion("0.1.0")!,
+            includePrereleases: false
+        )
+        if case .updateAvailable(let chosen) = stableSelection {
+            check(chosen.tagName == "v0.1.1", "stable channel selects newest stable release over newer prerelease")
+        } else {
+            check(false, "stable channel expected updateAvailable v0.1.1")
+        }
+
+        let prereleaseSelection = UpdateService.selectLatestRelease(
+            from: parsed,
+            currentVersion: AppVersion("0.1.1")!,
+            includePrereleases: true
+        )
+        if case .updateAvailable(let chosen) = prereleaseSelection {
+            check(chosen.tagName == "v0.2.0-rc.1", "prerelease channel offers newer RC release")
+        } else {
+            check(false, "prerelease channel expected updateAvailable v0.2.0-rc.1")
+        }
+
+        let onlyPrereleases = parsed.filter(\.isPrerelease)
+        let stableOnlyPre = UpdateService.selectLatestRelease(
+            from: onlyPrereleases,
+            currentVersion: AppVersion("0.1.0")!,
+            includePrereleases: false
+        )
+        check(stableOnlyPre == .upToDate(hasOnlyPrereleases: true),
+              "stable channel reports hasOnlyPrereleases when repo only has prereleases")
+
+        let sampleFile = dir.appendingPathComponent("sample-archive.zip")
+        try Data("clipdeck-release-payload".utf8).write(to: sampleFile)
+        // SHA-256 of "clipdeck-release-payload"
+        let checksumManifest = """
+        # comment line
+        0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ClipDeck-v0.1.1-macOS.dmg
+        not-a-hash  broken.zip
+        \(PayloadStore.sha256Hex(of: Data("clipdeck-release-payload".utf8))) *./sample-archive.zip
+        """
+        let sums = UpdateService.parseSHA256Sums(checksumManifest)
+        check(sums.count == 2 && sums["sample-archive.zip"] != nil,
+              "parseSHA256Sums parses standard and binary-mode checksum lines")
+        check(try UpdateService.verifySHA256(of: sampleFile, expectedHex: sums["sample-archive.zip"]!),
+              "verifySHA256 succeeds on matching file")
+        check(try !UpdateService.verifySHA256(of: sampleFile, expectedHex: String(repeating: "0", count: 64)),
+              "verifySHA256 rejects mismatched digest")
+
+        // Bundle replaceability checks.
+        let fakeApp = dir.appendingPathComponent("ClipDeck.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeApp, withIntermediateDirectories: true)
+        check(UpdateService.canReplaceRunningBundle(at: fakeApp).allowed,
+              "writable .app bundle is eligible for in-app replacement")
+        check(!UpdateService.canReplaceRunningBundle(at: dir.appendingPathComponent("ClipDeck")).allowed,
+              "non-.app dev binary is ineligible for in-app replacement")
+        check(!UpdateService.canReplaceRunningBundle(at: URL(fileURLWithPath: "/Volumes/ClipDeck/ClipDeck.app")).allowed,
+              "mounted DMG app is ineligible for in-app replacement")
+        check(!UpdateService.canReplaceRunningBundle(at: URL(fileURLWithPath: "/private/var/folders/xx/AppTranslocation/123/d/ClipDeck.app")).allowed,
+              "AppTranslocation path is ineligible for in-app replacement")
+
+        // Isolated defaults check: prerelease builds default to includePrereleases = true, stable to false.
+        let preSuiteName = "com.clipdeck.tests.\(UUID().uuidString)"
+        let stableSuiteName = "com.clipdeck.tests.\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: preSuiteName)
+            UserDefaults.standard.removePersistentDomain(forName: stableSuiteName)
+        }
+        let preUpdater = UpdateService(
+            currentVersion: AppVersion("0.1.0-rc.12"),
+            defaults: UserDefaults(suiteName: preSuiteName)!
+        )
+        let stableUpdater = UpdateService(
+            currentVersion: AppVersion("0.1.0"),
+            defaults: UserDefaults(suiteName: stableSuiteName)!
+        )
+        check(preUpdater.includePrereleases && !stableUpdater.includePrereleases,
+              "UpdateService defaults prerelease channel based on current build channel")
     }
 
     private static func makePixelPNG(width: Int, height: Int) -> Data {

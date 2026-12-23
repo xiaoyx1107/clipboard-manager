@@ -43,7 +43,10 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    public func present() {
+    public func present(tab: SettingsTab? = nil) {
+        if let tab {
+            settings.selectedTab = tab
+        }
         settings.refreshAccessibilityStatus()
         settings.refreshPinboards()
         syncWindow(to: settings.selectedTab, animated: false)
@@ -104,6 +107,7 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
 
     public func windowWillClose(_ notification: Notification) {
         settings.stopInlineHotkeyRecording()
+        settings.pinboardReorder.cancelDrag()
         settings.commitAllPendingRenames()
     }
 }
@@ -113,11 +117,16 @@ public struct SettingsView: View {
     @ObservedObject var settings: SettingsViewModel
     @ObservedObject private var preferences: PanelPreferences
     @ObservedObject private var recording: RecordingState
+    @ObservedObject private var pinboardReorder: CollectionReorderState
+    @ObservedObject private var updater: UpdateService
+    @ObservedObject private var accessibility = DisplayAccessibilityState.shared
 
     public init(settings: SettingsViewModel) {
         self.settings = settings
         preferences = settings.environment.preferences
         recording = settings.environment.recording
+        pinboardReorder = settings.pinboardReorder
+        updater = settings.environment.updater
     }
 
     public var body: some View {
@@ -133,6 +142,8 @@ public struct SettingsView: View {
                 collectionsPane
             case .permissions:
                 permissionsPane
+            case .updates:
+                updatesPane
             }
         }
         .formStyle(.grouped)
@@ -359,38 +370,27 @@ public struct SettingsView: View {
     }
 
     private var collectionsPane: some View {
-        Form {
+        let allBoards = settings.pinboards
+        let orderedBoards = pinboardReorder.orderedCollections(from: allBoards)
+        return Form {
             Section {
-                if settings.pinboards.isEmpty {
+                if allBoards.isEmpty {
                     Text("还没有收藏夹。在下方输入名称创建，或在面板中右键卡片收藏。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(settings.pinboards) { board in
-                        HStack(spacing: 8) {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                            TextField("名称", text: Binding(
-                                get: { settings.pinboardDrafts[board.id] ?? board.name },
-                                set: { settings.pinboardDrafts[board.id] = $0 }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit { settings.commitRename(id: board.id) }
-                            Text("\(board.itemCount) 项")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                                .frame(width: 48, alignment: .trailing)
-                            Button(role: .destructive) {
-                                settings.pendingDeletePinboard = board
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .help("删除收藏夹（历史项保留）")
-                            .accessibilityLabel("删除收藏夹 \(board.name)")
+                    VStack(spacing: 0) {
+                        ForEach(Array(orderedBoards.enumerated()), id: \.element.id) { displayIndex, board in
+                            pinboardRow(
+                                board,
+                                allBoards: allBoards,
+                                isLast: displayIndex == orderedBoards.count - 1
+                            )
                         }
                     }
+                    .coordinateSpace(name: "settingsPinboards")
+                    .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.2), value: pinboardReorder.displayOrder)
+                    .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.16), value: pinboardReorder.draggingID)
                 }
 
                 HStack(spacing: 8) {
@@ -401,11 +401,116 @@ public struct SettingsView: View {
                         .disabled(settings.newPinboardName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                Text("按回车或关闭设置窗口时自动保存重命名。删除收藏夹不会删除其中的剪贴板历史。")
+                Text("拖动左侧手柄或在面板标签栏直接拖动可调整顺序。按回车或关闭设置窗口时自动保存重命名；删除收藏夹不会删除历史记录。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func pinboardRow(_ board: CollectionDTO, allBoards: [CollectionDTO], isLast: Bool) -> some View {
+        let isDragging = pinboardReorder.draggingID == board.id
+        let persistedIndex = allBoards.firstIndex(where: { $0.id == board.id }) ?? 0
+        let dotColor = CollectionsController.dotColor(for: board, in: allBoards)
+        return HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(allBoards.count > 1 ? .secondary : .quaternary)
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+            }
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
+            .overlay {
+                if allBoards.count > 1 {
+                    DragCursorOverlay(isDragging: isDragging)
+                }
+            }
+            .gesture(pinboardDragGesture(for: board.id, currentIDs: allBoards.map(\.id)))
+            .help(allBoards.count > 1 ? "上下拖动调整顺序" : board.name)
+            .accessibilityLabel("拖动调整「\(board.name)」顺序")
+
+            TextField("名称", text: Binding(
+                get: { settings.pinboardDrafts[board.id] ?? board.name },
+                set: { settings.pinboardDrafts[board.id] = $0 }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .onSubmit { settings.commitRename(id: board.id) }
+
+            Text("\(board.itemCount) 项")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(width: 48, alignment: .trailing)
+                .contentShape(Rectangle())
+                .gesture(pinboardDragGesture(for: board.id, currentIDs: allBoards.map(\.id)))
+
+            Button(role: .destructive) {
+                settings.pendingDeletePinboard = board
+            } label: {
+                Image(systemName: "trash")
+            }
+            .help("删除收藏夹（历史项保留）")
+            .accessibilityLabel("删除收藏夹 \(board.name)")
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 4)
+        .background(
+            AxisSizeReporter(axis: .vertical) { height in
+                pinboardReorder.updateSize(height, for: board.id)
+            }
+        )
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isDragging ? Color(nsColor: .controlBackgroundColor) : .clear)
+                .shadow(color: Color.black.opacity(isDragging ? 0.16 : 0), radius: isDragging ? 6 : 0, y: isDragging ? 2 : 0)
+        )
+        .overlay(alignment: .bottom) {
+            if !isLast && !isDragging {
+                Divider().padding(.leading, 32)
+            }
+        }
+        .offset(y: isDragging ? pinboardReorder.dragOffset : 0)
+        .transaction { transaction in
+            if isDragging { transaction.animation = nil }
+        }
+        .zIndex(isDragging ? 10 : 0)
+        .contextMenu {
+            if allBoards.count > 1 {
+                Button("上移") { settings.movePinboard(id: board.id, by: -1) }
+                    .disabled(persistedIndex == 0)
+                Button("下移") { settings.movePinboard(id: board.id, by: 1) }
+                    .disabled(persistedIndex == allBoards.count - 1)
+                Divider()
+            }
+            Button("删除收藏夹…", role: .destructive) {
+                settings.pendingDeletePinboard = board
+            }
+        }
+        .accessibilityAction(named: "上移") {
+            settings.movePinboard(id: board.id, by: -1)
+        }
+        .accessibilityAction(named: "下移") {
+            settings.movePinboard(id: board.id, by: 1)
+        }
+    }
+
+    private func pinboardDragGesture(for id: UUID, currentIDs: [UUID]) -> some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("settingsPinboards"))
+            .onChanged { value in
+                pinboardReorder.updateDrag(
+                    id: id,
+                    translation: value.translation.height,
+                    currentIDs: currentIDs
+                )
+            }
+            .onEnded { _ in
+                pinboardReorder.endDrag { orderedIDs in
+                    settings.reorderPinboards(orderedIDs: orderedIDs)
+                }
+            }
     }
 
     private var permissionsPane: some View {
@@ -429,5 +534,302 @@ public struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private var updatesPane: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 38, height: 38)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ClipDeck")
+                            .font(.headline)
+                        Text(currentVersionLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+
+                    Spacer()
+
+                    Button("检查更新") {
+                        updater.checkForUpdates(userInitiated: true)
+                    }
+                    .disabled(updater.isBusy)
+                }
+
+                updateStatusContent
+            }
+
+            Section("更新偏好") {
+                Toggle("自动检查更新", isOn: $updater.automaticallyChecksForUpdates)
+
+                Picker("检查频率", selection: $updater.checkInterval) {
+                    ForEach(UpdateCheckInterval.allCases) { interval in
+                        Text(interval.displayName).tag(interval)
+                    }
+                }
+                .disabled(!updater.automaticallyChecksForUpdates)
+
+                Toggle("接收预发布版本（RC / Beta）", isOn: $updater.includePrereleases)
+
+                LabeledContent("发布仓库") {
+                    Button {
+                        updater.openReleasePage()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(updater.repository)
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .help("在浏览器中打开 GitHub Releases 页面")
+                }
+
+                Text("版本信息与安装包均来自 GitHub Releases，自动更新前会校验 SHA-256 摘要；ClipDeck 不会上传任何剪贴板内容。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var currentVersionLabel: String {
+        var text = "当前版本 v\(updater.currentVersion.description)"
+        if let build = updater.buildNumber, build != "1" {
+            text += " (\(build))"
+        }
+        return text
+    }
+
+    private var formattedLastChecked: String {
+        guard let date = updater.lastCheckedAt else { return "尚未检查" }
+        return date.formatted(.relative(presentation: .named))
+    }
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useMB, .useKB]
+        formatter.countStyle = .file
+        return formatter
+    }()
+
+    @ViewBuilder
+    private var updateStatusContent: some View {
+        switch updater.state {
+        case .idle:
+            HStack {
+                Text("上次检查：\(formattedLastChecked)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在从 GitHub 检查新版本…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .upToDate(let hasOnlyPrereleases):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("当前已是最新版本")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Text("上次检查：\(formattedLastChecked)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if hasOnlyPrereleases {
+                    Text("仓库目前仅有预发布版本，如需尝鲜可开启下方「接收预发布版本」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .available(let release):
+            let eligibility = updater.installEligibility
+            let canInAppInstall = release.supportsInAppInstall && eligibility.allowed
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text("发现新版本 \(release.tagName)")
+                        .font(.callout.weight(.semibold))
+                    if release.isPrerelease {
+                        Text("预发布")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+                    Spacer()
+                    if let date = release.publishedAt {
+                        Text(date.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !release.notes.isEmpty {
+                    ScrollView {
+                        Text(release.notes)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(maxHeight: 96)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(accessibility.increaseContrast ? 0.08 : 0.04))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(accessibility.increaseContrast ? 0.24 : 0.10), lineWidth: 0.5)
+                    )
+                }
+
+                HStack(spacing: 8) {
+                    if canInAppInstall {
+                        Button("下载并更新") {
+                            updater.downloadUpdate(release)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("在 GitHub 查看") {
+                            updater.openReleasePage(release)
+                        }
+                    } else {
+                        Button(release.dmgAsset != nil ? "下载 DMG 安装包" : "前往 GitHub 下载") {
+                            updater.openDMGDownload(release)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("在 GitHub 查看") {
+                            updater.openReleasePage(release)
+                        }
+                    }
+                    Spacer()
+                }
+
+                if !eligibility.allowed, let reason = eligibility.reason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .downloading(let release, let bytesWritten, let totalBytes):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("正在下载 \(release.tagName)…")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Text(downloadProgressText(written: bytesWritten, total: totalBytes))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                if totalBytes > 0 {
+                    ProgressView(value: Double(bytesWritten), total: Double(totalBytes))
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                }
+                HStack {
+                    Spacer()
+                    Button("取消") {
+                        updater.cancelDownload()
+                    }
+                }
+            }
+
+        case .verifying(let release):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在校验 \(release.tagName) 完整性（SHA-256 与签名）…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .readyToInstall(let release, _, _):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    Text("新版本 \(release.tagName) 已校验通过并准备就绪")
+                        .font(.callout.weight(.semibold))
+                }
+                Text("重启 ClipDeck 完成替换安装，所有剪贴板历史、收藏夹与设置都会保留。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button("重启并安装") {
+                        updater.installPreparedUpdate()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("稍后") {
+                        updater.dismissPreparedUpdate()
+                    }
+                    Spacer()
+                }
+            }
+
+        case .installing(let release):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在安装 \(release.tagName) 并重启…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .failed(let message, let release):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    Button("重试") {
+                        if let release, release.supportsInAppInstall, updater.installEligibility.allowed {
+                            updater.downloadUpdate(release)
+                        } else {
+                            updater.checkForUpdates(userInitiated: true)
+                        }
+                    }
+                    Button("在 GitHub 查看") {
+                        updater.openReleasePage(release)
+                    }
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    private func downloadProgressText(written: Int64, total: Int64) -> String {
+        let writtenStr = Self.byteFormatter.string(fromByteCount: written)
+        guard total > 0 else { return writtenStr }
+        let totalStr = Self.byteFormatter.string(fromByteCount: total)
+        let percent = Int((Double(written) / Double(total) * 100).rounded())
+        return "\(writtenStr) / \(totalStr) (\(min(max(percent, 0), 100))%)"
     }
 }
