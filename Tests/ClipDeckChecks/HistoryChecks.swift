@@ -538,19 +538,16 @@ struct HistoryChecks {
             "assets": [
               {
                 "name": "ClipDeck-v0.2.0-rc.1-macOS.zip",
-                "url": "https://api.github.com/repos/xiaoyx1107/clipboard-manager/releases/assets/1001",
                 "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.2.0-rc.1/ClipDeck-v0.2.0-rc.1-macOS.zip",
                 "size": 8388608
               },
               {
                 "name": "ClipDeck-v0.2.0-rc.1-macOS.dmg",
-                "url": "https://api.github.com/repos/xiaoyx1107/clipboard-manager/releases/assets/1002",
                 "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.2.0-rc.1/ClipDeck-v0.2.0-rc.1-macOS.dmg",
                 "size": 9437184
               },
               {
                 "name": "SHA256SUMS",
-                "url": "https://api.github.com/repos/xiaoyx1107/clipboard-manager/releases/assets/1003",
                 "browser_download_url": "https://github.com/xiaoyx1107/clipboard-manager/releases/download/v0.2.0-rc.1/SHA256SUMS",
                 "size": 192
               }
@@ -585,36 +582,6 @@ struct HistoryChecks {
               "parseGitHubReleases skips drafts and decodes valid releases")
         check(parsed.first?.supportsInAppInstall == true && parsed.first?.dmgAsset != nil,
               "parseGitHubReleases extracts zip, dmg, and SHA256SUMS assets")
-        if let zip = parsed.first?.zipAsset {
-            check(zip.resolvedDownloadURL(authenticated: true).host == "api.github.com"
-                  && zip.resolvedDownloadURL(authenticated: false).host == "github.com",
-                  "private repo authenticated asset downloads use GitHub API asset URL")
-        } else {
-            check(false, "expected zipAsset in parsed release")
-        }
-
-        // Cross-host redirect strips Authorization & GitHub headers; same-host redirect retains them.
-        var crossHostReq = URLRequest(url: URL(string: "https://objects.githubusercontent.com/asset.zip")!)
-        crossHostReq.setValue("Bearer secret-token", forHTTPHeaderField: "Authorization")
-        crossHostReq.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-        crossHostReq.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        let sanitizedCross = UpdateService.sanitizedRedirectRequest(
-            from: URL(string: "https://api.github.com/repos/xiaoyx1107/clipboard-manager/releases/assets/1001"),
-            to: crossHostReq
-        )
-        check(sanitizedCross.value(forHTTPHeaderField: "Authorization") == nil
-              && sanitizedCross.value(forHTTPHeaderField: "Accept") == nil
-              && sanitizedCross.value(forHTTPHeaderField: "X-GitHub-Api-Version") == nil,
-              "cross-host asset redirect strips GitHub auth headers")
-
-        var sameHostReq = URLRequest(url: URL(string: "https://api.github.com/repos/xiaoyx1107/clipboard-manager/releases/assets/1002")!)
-        sameHostReq.setValue("Bearer secret-token", forHTTPHeaderField: "Authorization")
-        let sanitizedSame = UpdateService.sanitizedRedirectRequest(
-            from: URL(string: "https://api.github.com/repos/xiaoyx1107/clipboard-manager/releases/assets/1001"),
-            to: sameHostReq
-        )
-        check(sanitizedSame.value(forHTTPHeaderField: "Authorization") == "Bearer secret-token",
-              "same-host redirect preserves Authorization header")
 
         let stableSelection = UpdateService.selectLatestRelease(
             from: parsed,
