@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import Security
 
 /// Semantic Version (SemVer 2.0.0) parser and comparator supporting prerelease tags
 /// such as `v0.1.0-rc.12` and stable tags such as `v0.2.0`.
@@ -129,12 +130,23 @@ public struct UpdateRelease: Equatable, Sendable {
     public struct Asset: Equatable, Sendable {
         public let name: String
         public let downloadURL: URL
+        /// GitHub REST API asset URL (`https://api.github.com/repos/.../releases/assets/{id}`),
+        /// required for authenticated downloads from private repositories.
+        public let apiURL: URL?
         public let size: Int64
 
-        public init(name: String, downloadURL: URL, size: Int64) {
+        public init(name: String, downloadURL: URL, apiURL: URL? = nil, size: Int64) {
             self.name = name
             self.downloadURL = downloadURL
+            self.apiURL = apiURL
             self.size = size
+        }
+
+        /// Returns the appropriate endpoint for downloading this asset given whether
+        /// the request carries a GitHub auth token.
+        public func resolvedDownloadURL(authenticated: Bool) -> URL {
+            if authenticated, let apiURL { return apiURL }
+            return downloadURL
         }
     }
 
@@ -200,6 +212,12 @@ public enum UpdateCheckInterval: Int, CaseIterable, Identifiable, Sendable {
     public var timeInterval: TimeInterval { TimeInterval(rawValue) }
 }
 
+public enum UpdateAuthSource: Equatable, Sendable {
+    case none
+    case keychainToken
+    case ghCLI
+}
+
 public enum UpdateState: Equatable, Sendable {
     case idle
     case checking
@@ -214,6 +232,8 @@ public enum UpdateState: Equatable, Sendable {
 
 /// Checks GitHub Releases for newer ClipDeck versions, downloads and SHA-256 verifies
 /// the universal macOS archive, and safely replaces the running `.app` bundle on relaunch.
+/// Supports both public repositories (unauthenticated) and private repositories (Keychain PAT
+/// or automatic local `gh` CLI token fallback).
 @MainActor
 public final class UpdateService: ObservableObject {
     public static let defaultRepository = "xiaoyx1107/clipboard-manager"
@@ -222,9 +242,15 @@ public final class UpdateService: ObservableObject {
     private static let checkIntervalKey = "updateCheckInterval"
     private static let includePrereleasesKey = "updateIncludePrereleases"
     private static let lastCheckedAtKey = "updateLastCheckedAt"
+    private static let hasStoredTokenKey = "updateHasStoredGitHubToken"
+
+    private nonisolated static let keychainService = "com.clipdeck.app.github-update-token"
+    private nonisolated static let keychainAccount = "github-token"
 
     @Published public private(set) var state: UpdateState = .idle
     @Published public private(set) var lastCheckedAt: Date?
+    @Published public private(set) var hasStoredToken: Bool
+    @Published public private(set) var lastAuthSource: UpdateAuthSource = .none
 
     @Published public var automaticallyChecksForUpdates: Bool {
         didSet {
@@ -259,6 +285,8 @@ public final class UpdateService: ObservableObject {
     private let defaults: UserDefaults
     private var cachedReleases: [UpdateRelease]?
     private var lastETag: String?
+    /// Active session token resolved during the last successful check (Keychain or `gh`).
+    private var activeAuthToken: String?
     private var checkTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
     private var startupTask: Task<Void, Never>?
@@ -301,6 +329,7 @@ public final class UpdateService: ObservableObject {
         }
 
         self.lastCheckedAt = defaults.object(forKey: Self.lastCheckedAtKey) as? Date
+        self.hasStoredToken = defaults.bool(forKey: Self.hasStoredTokenKey)
     }
 
     deinit {
@@ -343,6 +372,59 @@ public final class UpdateService: ObservableObject {
         Self.canReplaceRunningBundle(at: bundleURL)
     }
 
+    public var isGitHubCLIAvailable: Bool {
+        Self.findGitHubCLIPath() != nil
+    }
+
+    // MARK: - Token management (Keychain + optional `gh` CLI import)
+
+    @discardableResult
+    public func saveGitHubToken(_ rawToken: String) -> Bool {
+        let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearGitHubToken()
+            return true
+        }
+        guard Self.writeKeychainToken(trimmed) else { return false }
+        hasStoredToken = true
+        defaults.set(true, forKey: Self.hasStoredTokenKey)
+        activeAuthToken = trimmed
+        lastAuthSource = .keychainToken
+        lastETag = nil
+        return true
+    }
+
+    public func clearGitHubToken() {
+        Self.deleteKeychainToken()
+        hasStoredToken = false
+        defaults.set(false, forKey: Self.hasStoredTokenKey)
+        activeAuthToken = nil
+        lastAuthSource = .none
+        lastETag = nil
+    }
+
+    /// Reads the currently authenticated token from local `gh` CLI and stores it in Keychain,
+    /// then immediately checks for updates.
+    public func importTokenFromGitHubCLI() {
+        guard !isBusy else { return }
+        Task { [weak self] in
+            let token = await Task.detached(priority: .userInitiated) {
+                Self.readGitHubCLIToken()
+            }.value
+            guard let self else { return }
+            guard let token, !token.isEmpty else {
+                self.state = .failed(
+                    message: "未能从本机 gh CLI 读取登录凭据。请确认已运行过 `gh auth login`，或在下方手动粘贴 GitHub Token。",
+                    release: self.availableUpdate
+                )
+                return
+            }
+            if self.saveGitHubToken(token) {
+                self.checkForUpdates(userInitiated: true)
+            }
+        }
+    }
+
     // MARK: - Scheduling
 
     public func startPeriodicChecks() {
@@ -381,16 +463,53 @@ public final class UpdateService: ObservableObject {
         let repo = repository
         let version = currentVersion
         let etag = lastETag
+        let shouldReadKeychain = hasStoredToken
+        let existingMemoryToken = activeAuthToken
+        let existingSource = lastAuthSource
 
         checkTask?.cancel()
         checkTask = Task { [weak self] in
             do {
-                let result = try await Self.fetchGitHubReleases(
-                    repository: repo,
-                    userAgent: "ClipDeck/\(version.description)",
-                    etag: etag
-                )
+                let userAgent = "ClipDeck/\(version.description)"
+                var resolvedToken: String? = existingMemoryToken
+                var resolvedSource: UpdateAuthSource = existingSource
+                if resolvedToken == nil, shouldReadKeychain {
+                    resolvedToken = await Task.detached(priority: .userInitiated) {
+                        Self.readKeychainToken()
+                    }.value
+                    resolvedSource = resolvedToken != nil ? .keychainToken : .none
+                }
+
+                let result: FetchResult
+                do {
+                    result = try await Self.fetchGitHubReleases(
+                        repository: repo,
+                        userAgent: userAgent,
+                        etag: etag,
+                        authToken: resolvedToken
+                    )
+                } catch let err as UpdateError where err.isRepositoryNotAccessible && resolvedToken == nil {
+                    // Private GitHub repos return 404 to unauthenticated requests.
+                    // Seamlessly fall back to the user's local `gh auth token` if logged in.
+                    if let cliToken = await Task.detached(priority: .userInitiated, operation: {
+                        Self.readGitHubCLIToken()
+                    }).value, !cliToken.isEmpty {
+                        resolvedToken = cliToken
+                        resolvedSource = .ghCLI
+                        result = try await Self.fetchGitHubReleases(
+                            repository: repo,
+                            userAgent: userAgent,
+                            etag: nil,
+                            authToken: cliToken
+                        )
+                    } else {
+                        throw err
+                    }
+                }
+
                 guard let self, !Task.isCancelled else { return }
+                self.activeAuthToken = resolvedToken
+                self.lastAuthSource = resolvedToken != nil ? resolvedSource : .none
 
                 let releases: [UpdateRelease]
                 switch result {
@@ -461,8 +580,13 @@ public final class UpdateService: ObservableObject {
             )
             return
         }
-        guard zipAsset.downloadURL.scheme?.lowercased() == "https",
-              checksumAsset.downloadURL.scheme?.lowercased() == "https" else {
+        let token = activeAuthToken
+        let isAuthenticated = token != nil
+        let zipURL = zipAsset.resolvedDownloadURL(authenticated: isAuthenticated)
+        let checksumURL = checksumAsset.resolvedDownloadURL(authenticated: isAuthenticated)
+
+        guard zipURL.scheme?.lowercased() == "https",
+              checksumURL.scheme?.lowercased() == "https" else {
             state = .failed(message: "更新包地址不安全，已取消下载。", release: release)
             return
         }
@@ -482,7 +606,11 @@ public final class UpdateService: ObservableObject {
                 try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
                 // 1. Download SHA256SUMS manifest first (tiny file).
-                let checksumData = try await Self.downloadSmallData(from: checksumAsset.downloadURL, userAgent: userAgent)
+                let checksumData = try await Self.downloadSmallData(
+                    from: checksumURL,
+                    userAgent: userAgent,
+                    authToken: token
+                )
                 guard let checksumText = String(data: checksumData, encoding: .utf8) else {
                     throw UpdateError.invalidChecksumManifest
                 }
@@ -494,9 +622,10 @@ public final class UpdateService: ObservableObject {
                 // 2. Stream ZIP archive to disk with determinate progress.
                 let zipDestination = workDir.appendingPathComponent(zipAsset.name)
                 try await Self.downloadFile(
-                    from: zipAsset.downloadURL,
+                    from: zipURL,
                     to: zipDestination,
-                    userAgent: userAgent
+                    userAgent: userAgent,
+                    authToken: token
                 ) { [weak self] written, total in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -648,6 +777,7 @@ public final class UpdateService: ObservableObject {
     public nonisolated static func parseGitHubReleases(data: Data) throws -> [UpdateRelease] {
         struct RawAsset: Decodable {
             let name: String
+            let url: String?
             let browser_download_url: String
             let size: Int64
         }
@@ -676,7 +806,8 @@ public final class UpdateService: ObservableObject {
             }
             let assets: [UpdateRelease.Asset] = raw.assets.compactMap { asset in
                 guard let url = URL(string: asset.browser_download_url) else { return nil }
-                return UpdateRelease.Asset(name: asset.name, downloadURL: url, size: asset.size)
+                let apiURL = asset.url.flatMap(URL.init(string:))
+                return UpdateRelease.Asset(name: asset.name, downloadURL: url, apiURL: apiURL, size: asset.size)
             }
             let zipAsset = assets.first { $0.name.lowercased().hasSuffix(".zip") }
             let dmgAsset = assets.first { $0.name.lowercased().hasSuffix(".dmg") }
@@ -747,6 +878,88 @@ public final class UpdateService: ObservableObject {
         return (true, nil)
     }
 
+    /// Strips sensitive GitHub API headers when a redirect crosses to another host
+    /// (such as `objects.githubusercontent.com`), preventing S3 400 errors and token leaks.
+    public nonisolated static func sanitizedRedirectRequest(
+        from originalURL: URL?,
+        to newRequest: URLRequest
+    ) -> URLRequest {
+        guard originalURL?.host?.lowercased() != newRequest.url?.host?.lowercased() else {
+            return newRequest
+        }
+        var cleaned = newRequest
+        cleaned.setValue(nil, forHTTPHeaderField: "Authorization")
+        cleaned.setValue(nil, forHTTPHeaderField: "Accept")
+        cleaned.setValue(nil, forHTTPHeaderField: "X-GitHub-Api-Version")
+        return cleaned
+    }
+
+    // MARK: - Keychain & local `gh` CLI helpers
+
+    private nonisolated static func writeKeychainToken(_ token: String) -> Bool {
+        let data = Data(token.utf8)
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: keychainService,
+            kSecAttrAccount: keychainAccount,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var attributes = query
+        attributes[kSecValueData] = data
+        attributes[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+    }
+
+    private nonisolated static func readKeychainToken() -> String? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: keychainService,
+            kSecAttrAccount: keychainAccount,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token?.isEmpty == false ? token : nil
+    }
+
+    private nonisolated static func deleteKeychainToken() {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: keychainService,
+            kSecAttrAccount: keychainAccount,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private nonisolated static func findGitHubCLIPath() -> String? {
+        let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private nonisolated static func readGitHubCLIToken() -> String? {
+        guard let ghPath = findGitHubCLIPath() else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ghPath)
+        process.arguments = ["auth", "token"]
+        let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token?.isEmpty == false ? token : nil
+    }
+
     // MARK: - Networking & process helpers
 
     private enum FetchResult {
@@ -756,6 +969,8 @@ public final class UpdateService: ObservableObject {
 
     private enum UpdateError: LocalizedError {
         case rateLimited
+        case repositoryNotFound(authenticated: Bool)
+        case unauthorized
         case httpStatus(Int)
         case invalidChecksumManifest
         case missingChecksumEntry(String)
@@ -764,10 +979,26 @@ public final class UpdateService: ObservableObject {
         case bundleIdentifierMismatch
         case commandFailed(String, Int32)
 
+        var isRepositoryNotAccessible: Bool {
+            switch self {
+            case .repositoryNotFound, .unauthorized:
+                return true
+            default:
+                return false
+            }
+        }
+
         var errorDescription: String? {
             switch self {
             case .rateLimited:
                 return "GitHub API 请求过于频繁，请稍后再试，或前往 Release 页面手动查看。"
+            case .repositoryNotFound(let authenticated):
+                if authenticated {
+                    return "无法访问 GitHub 仓库（HTTP 404），请确认 Token 具备该仓库的只读权限（Contents: Read）。"
+                }
+                return "无法访问仓库（HTTP 404）：该仓库为私有仓库，请在下方配置只读 GitHub Token（或先在本机登录 gh CLI），也可将仓库设为公开。"
+            case .unauthorized:
+                return "GitHub 访问凭据无效或已过期（HTTP 401），请在下方重新配置 Token。"
             case .httpStatus(let code):
                 return "GitHub 返回了异常状态（HTTP \(code)），请稍后再试。"
             case .invalidChecksumManifest:
@@ -789,7 +1020,8 @@ public final class UpdateService: ObservableObject {
     private nonisolated static func fetchGitHubReleases(
         repository: String,
         userAgent: String,
-        etag: String?
+        etag: String?,
+        authToken: String?
     ) async throws -> FetchResult {
         guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=20") else {
             throw URLError(.badURL)
@@ -798,6 +1030,9 @@ public final class UpdateService: ObservableObject {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let authToken {
+            request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
         if let etag {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
@@ -808,6 +1043,12 @@ public final class UpdateService: ObservableObject {
         }
         if http.statusCode == 304 {
             return .notModified
+        }
+        if http.statusCode == 401 {
+            throw UpdateError.unauthorized
+        }
+        if http.statusCode == 404 {
+            throw UpdateError.repositoryNotFound(authenticated: authToken != nil)
         }
         if http.statusCode == 403 || http.statusCode == 429,
            http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" {
@@ -820,11 +1061,23 @@ public final class UpdateService: ObservableObject {
         return .fetched(releases, etag: http.value(forHTTPHeaderField: "ETag"))
     }
 
-    private nonisolated static func downloadSmallData(from url: URL, userAgent: String) async throws -> Data {
+    private nonisolated static func downloadSmallData(
+        from url: URL,
+        userAgent: String,
+        authToken: String?
+    ) async throws -> Data {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        if let authToken {
+            request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        }
+        let redirectDelegate = RedirectSanitizingDelegate()
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: redirectDelegate)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if http.statusCode == 401 { throw UpdateError.unauthorized }
+            if http.statusCode == 404 { throw UpdateError.repositoryNotFound(authenticated: authToken != nil) }
             throw UpdateError.httpStatus(http.statusCode)
         }
         return data
@@ -834,10 +1087,16 @@ public final class UpdateService: ObservableObject {
         from url: URL,
         to destination: URL,
         userAgent: String,
+        authToken: String?,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let authToken {
+            request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        }
 
         let delegate = DownloadTaskBridge(destination: destination, onProgress: onProgress)
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
@@ -962,6 +1221,20 @@ public final class UpdateService: ObservableObject {
     }
 }
 
+private final class RedirectSanitizingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(
+            UpdateService.sanitizedRedirectRequest(from: task.originalRequest?.url, to: request)
+        )
+    }
+}
+
 private final class DownloadTaskBridge: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destination: URL
     private let onProgress: @Sendable (Int64, Int64) -> Void
@@ -1007,6 +1280,18 @@ private final class DownloadTaskBridge: NSObject, URLSessionDownloadDelegate, @u
         case .success: continuation.resume()
         case .failure(let error): continuation.resume(throwing: error)
         }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(
+            UpdateService.sanitizedRedirectRequest(from: task.originalRequest?.url, to: request)
+        )
     }
 
     func urlSession(

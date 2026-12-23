@@ -173,31 +173,141 @@ struct AxisSizeReporter: View {
     }
 }
 
-/// Native AppKit cursor rect helper for drag handles (avoids unbalanced `NSCursor.push/pop`).
-struct DragCursorOverlay: NSViewRepresentable {
-    var isDragging: Bool
+/// Native AppKit pointer-drag & click handler used for collection tabs (non-activating panel)
+/// and Settings drag handles (grouped Form). Avoids SwiftUI `Button` swallowing drag events
+/// and tracks window coordinates so reordering siblings mid-drag never cancels or jumps.
+struct ReorderDragOverlay: NSViewRepresentable {
+    enum Axis { case horizontal, vertical }
 
-    func makeNSView(context: Context) -> CursorView {
-        let view = CursorView()
-        view.isDragging = isDragging
+    let axis: Axis
+    let isReorderEnabled: Bool
+    var hoverCursor: NSCursor? = nil
+    var toolTip: String? = nil
+    var onTap: (() -> Void)? = nil
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: () -> Void
+    let onDragCancelled: () -> Void
+
+    func makeNSView(context: Context) -> DragTrackingView {
+        let view = DragTrackingView()
+        configure(view)
         return view
     }
 
-    func updateNSView(_ view: CursorView, context: Context) {
-        if view.isDragging != isDragging {
-            view.isDragging = isDragging
+    func updateNSView(_ view: DragTrackingView, context: Context) {
+        configure(view)
+    }
+
+    private func configure(_ view: DragTrackingView) {
+        let cursorChanged = view.isReorderEnabled != isReorderEnabled || view.hoverCursor !== hoverCursor
+        view.axis = axis
+        view.isReorderEnabled = isReorderEnabled
+        view.hoverCursor = hoverCursor
+        view.toolTip = toolTip
+        view.onTap = onTap
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+        view.onDragCancelled = onDragCancelled
+        if cursorChanged {
             view.window?.invalidateCursorRects(for: view)
         }
     }
 
-    final class CursorView: NSView {
-        var isDragging = false
+    final class DragTrackingView: NSView {
+        var axis: Axis = .horizontal
+        var isReorderEnabled = false
+        var hoverCursor: NSCursor?
+        var onTap: (() -> Void)?
+        var onDragChanged: ((CGFloat) -> Void)?
+        var onDragEnded: (() -> Void)?
+        var onDragCancelled: (() -> Void)?
 
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        private var mouseDownInWindow: NSPoint?
+        private var didStartDrag = false
+        private var pushedClosedHand = false
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        /// Let right-click and Ctrl-click fall straight through to SwiftUI `.contextMenu`.
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            if let event = NSApp.currentEvent {
+                switch event.type {
+                case .rightMouseDown, .rightMouseUp, .rightMouseDragged:
+                    return nil
+                case .leftMouseDown where event.modifierFlags.contains(.control):
+                    return nil
+                default:
+                    break
+                }
+            }
+            return super.hitTest(point)
+        }
 
         override func resetCursorRects() {
             super.resetCursorRects()
-            addCursorRect(bounds, cursor: isDragging ? .closedHand : .openHand)
+            if isReorderEnabled, let hoverCursor {
+                addCursorRect(bounds, cursor: hoverCursor)
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            mouseDownInWindow = event.locationInWindow
+            didStartDrag = false
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard isReorderEnabled, let start = mouseDownInWindow else { return }
+            let current = event.locationInWindow
+            let distance = hypot(current.x - start.x, current.y - start.y)
+            if !didStartDrag {
+                guard distance >= 5 else { return }
+                didStartDrag = true
+                if !pushedClosedHand {
+                    NSCursor.closedHand.push()
+                    pushedClosedHand = true
+                }
+            }
+            let delta = axis == .horizontal ? (current.x - start.x) : (start.y - current.y)
+            onDragChanged?(delta)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard mouseDownInWindow != nil else { return }
+            mouseDownInWindow = nil
+            if didStartDrag {
+                didStartDrag = false
+                popCursorIfNeeded()
+                onDragEnded?()
+            } else {
+                let local = convert(event.locationInWindow, from: nil)
+                if bounds.contains(local) {
+                    onTap?()
+                }
+            }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                cleanupIfDragging()
+            }
+        }
+
+        private func cleanupIfDragging() {
+            mouseDownInWindow = nil
+            popCursorIfNeeded()
+            if didStartDrag {
+                didStartDrag = false
+                onDragCancelled?()
+            }
+        }
+
+        private func popCursorIfNeeded() {
+            guard pushedClosedHand else { return }
+            NSCursor.pop()
+            pushedClosedHand = false
         }
     }
 }

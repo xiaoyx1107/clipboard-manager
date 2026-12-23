@@ -47,7 +47,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .privacy: return 460
         case .collections: return 360
         case .permissions: return 190
-        case .updates: return 430
+        case .updates: return 480
         }
     }
 }
@@ -93,6 +93,8 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var newPinboardName = ""
     @Published public private(set) var pinboards: [CollectionDTO] = []
     @Published public var pinboardDrafts: [UUID: String] = [:]
+    @Published public var gitHubTokenDraft = ""
+    @Published public var showGitHubTokenEditor = false
     public let pinboardReorder = CollectionReorderState(spacing: 0, fallbackSize: 38)
     @Published public private(set) var isAccessibilityGranted: Bool
     @Published public private(set) var excludedApps: [ExcludedAppRow] = []
@@ -338,6 +340,23 @@ public final class SettingsViewModel: ObservableObject {
 
     public func movePinboard(id: UUID, by delta: Int) {
         environment.collections.move(id: id, by: delta)
+    }
+
+    // MARK: - Update Credentials
+
+    public func saveGitHubTokenDraft() {
+        let trimmed = gitHubTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if environment.updater.saveGitHubToken(trimmed) {
+            gitHubTokenDraft = ""
+            showGitHubTokenEditor = false
+            environment.updater.checkForUpdates(userInitiated: true)
+        }
+    }
+
+    public func cancelGitHubTokenEditing() {
+        gitHubTokenDraft = ""
+        showGitHubTokenEditor = false
     }
 
     // MARK: - Inline Hotkey Recording

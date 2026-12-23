@@ -388,7 +388,6 @@ public struct SettingsView: View {
                             )
                         }
                     }
-                    .coordinateSpace(name: "settingsPinboards")
                     .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.2), value: pinboardReorder.displayOrder)
                     .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.16), value: pinboardReorder.draggingID)
                 }
@@ -412,11 +411,12 @@ public struct SettingsView: View {
         let isDragging = pinboardReorder.draggingID == board.id
         let persistedIndex = allBoards.firstIndex(where: { $0.id == board.id }) ?? 0
         let dotColor = CollectionsController.dotColor(for: board, in: allBoards)
+        let canReorder = allBoards.count > 1
         return HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(allBoards.count > 1 ? .secondary : .quaternary)
+                    .foregroundStyle(canReorder ? .secondary : .quaternary)
                 Circle()
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
@@ -424,12 +424,28 @@ public struct SettingsView: View {
             .frame(width: 28, height: 28)
             .contentShape(Rectangle())
             .overlay {
-                if allBoards.count > 1 {
-                    DragCursorOverlay(isDragging: isDragging)
-                }
+                ReorderDragOverlay(
+                    axis: .vertical,
+                    isReorderEnabled: canReorder,
+                    hoverCursor: .openHand,
+                    toolTip: canReorder ? "上下拖动调整顺序" : board.name,
+                    onDragChanged: { delta in
+                        pinboardReorder.updateDrag(
+                            id: board.id,
+                            translation: delta,
+                            currentIDs: settings.pinboards.map(\.id)
+                        )
+                    },
+                    onDragEnded: {
+                        pinboardReorder.endDrag { orderedIDs in
+                            settings.reorderPinboards(orderedIDs: orderedIDs)
+                        }
+                    },
+                    onDragCancelled: {
+                        pinboardReorder.cancelDrag()
+                    }
+                )
             }
-            .gesture(pinboardDragGesture(for: board.id, currentIDs: allBoards.map(\.id)))
-            .help(allBoards.count > 1 ? "上下拖动调整顺序" : board.name)
             .accessibilityLabel("拖动调整「\(board.name)」顺序")
 
             TextField("名称", text: Binding(
@@ -445,7 +461,29 @@ public struct SettingsView: View {
                 .monospacedDigit()
                 .frame(width: 48, alignment: .trailing)
                 .contentShape(Rectangle())
-                .gesture(pinboardDragGesture(for: board.id, currentIDs: allBoards.map(\.id)))
+                .overlay {
+                    ReorderDragOverlay(
+                        axis: .vertical,
+                        isReorderEnabled: canReorder,
+                        hoverCursor: .openHand,
+                        toolTip: canReorder ? "上下拖动调整顺序" : nil,
+                        onDragChanged: { delta in
+                            pinboardReorder.updateDrag(
+                                id: board.id,
+                                translation: delta,
+                                currentIDs: settings.pinboards.map(\.id)
+                            )
+                        },
+                        onDragEnded: {
+                            pinboardReorder.endDrag { orderedIDs in
+                                settings.reorderPinboards(orderedIDs: orderedIDs)
+                            }
+                        },
+                        onDragCancelled: {
+                            pinboardReorder.cancelDrag()
+                        }
+                    )
+                }
 
             Button(role: .destructive) {
                 settings.pendingDeletePinboard = board
@@ -478,7 +516,7 @@ public struct SettingsView: View {
         }
         .zIndex(isDragging ? 10 : 0)
         .contextMenu {
-            if allBoards.count > 1 {
+            if canReorder {
                 Button("上移") { settings.movePinboard(id: board.id, by: -1) }
                     .disabled(persistedIndex == 0)
                 Button("下移") { settings.movePinboard(id: board.id, by: 1) }
@@ -495,22 +533,6 @@ public struct SettingsView: View {
         .accessibilityAction(named: "下移") {
             settings.movePinboard(id: board.id, by: 1)
         }
-    }
-
-    private func pinboardDragGesture(for id: UUID, currentIDs: [UUID]) -> some Gesture {
-        DragGesture(minimumDistance: 6, coordinateSpace: .named("settingsPinboards"))
-            .onChanged { value in
-                pinboardReorder.updateDrag(
-                    id: id,
-                    translation: value.translation.height,
-                    currentIDs: currentIDs
-                )
-            }
-            .onEnded { _ in
-                pinboardReorder.endDrag { orderedIDs in
-                    settings.reorderPinboards(orderedIDs: orderedIDs)
-                }
-            }
     }
 
     private var permissionsPane: some View {
@@ -592,7 +614,54 @@ public struct SettingsView: View {
                     .help("在浏览器中打开 GitHub Releases 页面")
                 }
 
-                Text("版本信息与安装包均来自 GitHub Releases，自动更新前会校验 SHA-256 摘要；ClipDeck 不会上传任何剪贴板内容。")
+                LabeledContent("私有仓库凭据") {
+                    HStack(spacing: 8) {
+                        if updater.hasStoredToken {
+                            Label("已保存至钥匙串", systemImage: "key.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("更换") {
+                                settings.showGitHubTokenEditor.toggle()
+                            }
+                            Button("清除", role: .destructive) {
+                                updater.clearGitHubToken()
+                                settings.cancelGitHubTokenEditing()
+                            }
+                        } else {
+                            if updater.lastAuthSource == .ghCLI {
+                                Label("已自动使用 gh CLI", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else if updater.isGitHubCLIAvailable {
+                                Button("从 gh 读取") {
+                                    updater.importTokenFromGitHubCLI()
+                                }
+                                .disabled(updater.isBusy)
+                                .help("读取本机已登录的 GitHub CLI 凭据并保存到钥匙串")
+                            }
+                            Button(settings.showGitHubTokenEditor ? "收起" : "配置 Token") {
+                                settings.showGitHubTokenEditor.toggle()
+                            }
+                        }
+                    }
+                }
+
+                if settings.showGitHubTokenEditor {
+                    HStack(spacing: 8) {
+                        SecureField("粘贴只读 GitHub Token（Contents: Read）", text: $settings.gitHubTokenDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { settings.saveGitHubTokenDraft() }
+                        Button("保存") {
+                            settings.saveGitHubTokenDraft()
+                        }
+                        .disabled(settings.gitHubTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("取消") {
+                            settings.cancelGitHubTokenEditing()
+                        }
+                    }
+                }
+
+                Text("版本信息与安装包均来自 GitHub Releases，自动更新前会校验 SHA-256 摘要；私有仓库会自动尝试本机 gh 登录态，也可手动配置只读 Token（保存于 macOS 钥匙串）。ClipDeck 不会上传任何剪贴板内容。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
