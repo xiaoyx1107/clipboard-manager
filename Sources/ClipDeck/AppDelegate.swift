@@ -68,6 +68,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsViewModel?.onPanelHeightChanged = { [weak self] in
                 self?.panelController?.repositionIfVisible()
             }
+            settingsViewModel?.onFaviconCacheCleared = { [weak self] in
+                self?.viewModel?.media.clearFavicons()
+            }
 
             registerHotkey(HotkeyManager.Hotkey.load())
             setupStatusItem()

@@ -251,28 +251,40 @@ public struct SettingsView: View {
     }
 
     private var appearancePane: some View {
-        Form {
-            Section {
+        let currentTheme = preferences.panelAppearance.theme
+        let previewMode = preferences.panelAppearance.appearanceMode
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 3)
+        return Form {
+            Section("主题风格") {
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(PanelThemeStyle.allCases) { style in
+                        ThemeGalleryTile(
+                            style: style,
+                            previewMode: previewMode,
+                            isSelected: currentTheme == style,
+                            increaseContrast: accessibility.increaseContrast
+                        ) {
+                            preferences.panelAppearance.selectTheme(style)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+
+                Picker("外观模式", selection: $preferences.panelAppearance.appearanceMode) {
+                    ForEach(ThemeAppearanceMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Section("细节微调") {
                 Stepper(
                     value: $preferences.cardPreviewFontSize,
                     in: PanelPreferences.cardPreviewFontSizes
                 ) {
                     Text("卡片正文字号 \(preferences.cardPreviewFontSize) pt")
                         .monospacedDigit()
-                }
-
-                LabeledContent("背景底色") {
-                    HStack(spacing: 8) {
-                        ColorPicker("背景底色", selection: Binding(
-                            get: { Color(nsColor: preferences.panelAppearance.color ?? PanelAppearance.systemTint) },
-                            set: { preferences.panelAppearance.color = NSColor($0) }
-                        ), supportsOpacity: false)
-                        .labelsHidden()
-                        Button("跟随系统") { preferences.panelAppearance.color = nil }
-                            .disabled(preferences.panelAppearance.color == nil)
-                        Button("恢复默认") { preferences.panelAppearance.reset() }
-                            .help("恢复系统底色和默认透明度")
-                    }
                 }
 
                 LabeledContent("背景透明度") {
@@ -288,7 +300,22 @@ public struct SettingsView: View {
                     }
                 }
 
-                Text("当系统开启「降低透明度」或「增强对比度」时，面板会自动切换为高对比不透明表面。")
+                LabeledContent("自定义底色") {
+                    HStack(spacing: 8) {
+                        ColorPicker("背景底色", selection: Binding(
+                            get: { Color(nsColor: preferences.panelAppearance.color ?? currentTheme.panelTintColor) },
+                            set: { preferences.panelAppearance.color = NSColor($0) }
+                        ), supportsOpacity: false)
+                        .labelsHidden()
+                        Button("跟随主题") { preferences.panelAppearance.color = nil }
+                            .disabled(preferences.panelAppearance.color == nil)
+                        Button("恢复主题默认") { preferences.panelAppearance.reset() }
+                            .disabled(!preferences.panelAppearance.hasCustomOverrides)
+                            .help("恢复当前主题的默认底色和透明度")
+                    }
+                }
+
+                Text("当系统开启「降低透明度」或「增强对比度」时，面板会自动切换为高对比表面。也可以在面板右上角「⋯ → 主题风格」中快速切换。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -318,6 +345,18 @@ public struct SettingsView: View {
             Section("隐私保护") {
                 Toggle("忽略机密内容（密码管理器、标记为机密的数据）", isOn: $settings.ignoreConfidential)
                 Toggle("忽略临时内容（其他应用自动生成的数据）", isOn: $settings.ignoreTransient)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Toggle("自动获取链接网站图标", isOn: $preferences.fetchLinkFavicons)
+                        Spacer()
+                        Button("清除图标缓存") { settings.clearFaviconCache() }
+                            .controlSize(.small)
+                    }
+                    Text("仅使用链接域名（不含路径与参数）解析网站图标并缓存到本地，自动跳过本机与内网地址。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -853,5 +892,250 @@ public struct SettingsView: View {
         let totalStr = Self.byteFormatter.string(fromByteCount: total)
         let percent = Int((Double(written) / Double(total) * 100).rounded())
         return "\(writtenStr) / \(totalStr) (\(min(max(percent, 0), 100))%)"
+    }
+}
+
+/// Interactive miniature preview card for choosing a visual theme in Settings → 外观.
+private struct ThemeGalleryTile: View {
+    let style: PanelThemeStyle
+    let previewMode: ThemeAppearanceMode
+    let isSelected: Bool
+    let increaseContrast: Bool
+    let onSelect: () -> Void
+
+    private func dynamicOrFixed(light: NSColor, dark: NSColor) -> Color {
+        switch previewMode {
+        case .light: return Color(nsColor: light)
+        case .dark: return Color(nsColor: dark)
+        case .system: return Color(nsColor: .clipDynamic(light: light, dark: dark))
+        }
+    }
+
+    private func themedColor(_ color: NSColor) -> Color {
+        switch previewMode {
+        case .system:
+            return Color(nsColor: color)
+        case .light, .dark:
+            var resolved = color
+            let appearance = NSAppearance(named: previewMode == .dark ? .darkAqua : .aqua)
+            appearance?.performAsCurrentDrawingAppearance {
+                resolved = color.usingColorSpace(.sRGB) ?? color
+            }
+            return Color(nsColor: resolved)
+        }
+    }
+
+    var body: some View {
+        let accent = themedColor(style.selectionAccentNSColor)
+        return Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 6) {
+                miniatureShelf(accent: accent)
+
+                HStack(spacing: 4) {
+                    Text(style.displayName)
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(.horizontal, 2)
+
+                Text(style.subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 2)
+            }
+            .padding(7)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isSelected
+                            ? Color.accentColor
+                            : Color.primary.opacity(increaseContrast ? 0.28 : 0.10),
+                        lineWidth: isSelected ? 2 : 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(style.displayName)，\(style.subtitle)")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+    }
+
+    private func miniatureShelf(accent: Color) -> some View {
+        let shelfColor = themedColor(style.panelTintColor)
+        let border = dynamicOrFixed(
+            light: style.panelBorderColor(dark: false, increaseContrast: increaseContrast),
+            dark: style.panelBorderColor(dark: true, increaseContrast: increaseContrast)
+        )
+        let pillFill = dynamicOrFixed(
+            light: style.activePillBackground(dark: false, increaseContrast: increaseContrast),
+            dark: style.activePillBackground(dark: true, increaseContrast: increaseContrast)
+        )
+        let previewHues: (CGFloat, CGFloat) = {
+            switch style {
+            case .paste: return (2.0 / 12.0, 7.0 / 12.0)       // Sunny Gold + Paste Blue
+            case .liquidGlass: return (6.0 / 12.0, 9.0 / 12.0) // Ocean Cyan + Vivid Violet
+            case .minimal: return (4.0 / 12.0, 0.0 / 12.0)     // Emerald + Coral Red
+            case .paper: return (2.0 / 12.0, 7.0 / 12.0)       // Warm Ochre + Denim Blue
+            case .midnight: return (9.0 / 12.0, 6.0 / 12.0)    // Ultraviolet + Sky Pulse
+            }
+        }()
+        let cardAHeader = Color(nsColor: style.headerNSColor(forHue: previewHues.0, increaseContrast: increaseContrast))
+        let cardBHeader = Color(nsColor: style.headerNSColor(forHue: previewHues.1, increaseContrast: increaseContrast))
+        let glassStart = dynamicOrFixed(
+            light: NSColor(srgbRed: 0.80, green: 0.88, blue: 0.98, alpha: 1),
+            dark: NSColor(srgbRed: 0.24, green: 0.30, blue: 0.48, alpha: 1)
+        )
+        let glassEnd = dynamicOrFixed(
+            light: NSColor(srgbRed: 0.94, green: 0.89, blue: 0.96, alpha: 1),
+            dark: NSColor(srgbRed: 0.14, green: 0.18, blue: 0.28, alpha: 1)
+        )
+        return ZStack {
+            if style == .liquidGlass {
+                LinearGradient(colors: [glassStart, glassEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+            shelfColor.opacity(style == .liquidGlass ? 0.64 : 1.0)
+
+            VStack(spacing: 6) {
+                // Miniature toolbar strip
+                HStack(spacing: 4) {
+                    Spacer()
+                    Capsule()
+                        .fill(pillFill)
+                        .frame(width: 24, height: 7)
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 4, height: 4)
+                    Circle()
+                        .fill(Color.pink)
+                        .frame(width: 4, height: 4)
+                    Spacer()
+                }
+                .padding(.top, 6)
+
+                // Two miniature cards
+                HStack(spacing: 7) {
+                    miniatureCard(headerColor: cardAHeader, selected: true, accent: accent)
+                    miniatureCard(headerColor: cardBHeader, selected: false, accent: accent)
+                }
+                .padding(.horizontal, 7)
+                .padding(.bottom, 7)
+            }
+        }
+        .frame(height: 76)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(border, lineWidth: 0.75)
+        )
+    }
+
+    private func miniatureCard(headerColor: Color, selected: Bool, accent: Color) -> some View {
+        let cardFill = dynamicOrFixed(
+            light: style.cardFillNSColor(dark: false, reduceTransparency: style != .liquidGlass),
+            dark: style.cardFillNSColor(dark: true, reduceTransparency: style != .liquidGlass)
+        )
+        let cardBorder = themedColor(style.cardBorderNSColor(increaseContrast: increaseContrast))
+        let lineColor = themedColor(style.primaryTextNSColor)
+        let corner: CGFloat = style == .liquidGlass ? 7 : (style == .minimal ? 4.5 : 5.5)
+
+        return ZStack(alignment: .topTrailing) {
+            cardFill
+
+            VStack(alignment: .leading, spacing: 0) {
+                switch style.headerStyle {
+                case .pasteFloating, .editorialBand, .midnightGradient:
+                    headerColor
+                        .frame(height: 15)
+                        .overlay(alignment: .bottom) {
+                            if style == .midnight {
+                                Rectangle().fill(Color.white.opacity(0.35)).frame(height: 0.75)
+                            }
+                        }
+                case .frostedTint:
+                    headerColor.opacity(0.24)
+                        .frame(height: 14)
+                        .overlay(alignment: .leading) {
+                            Circle().fill(headerColor).frame(width: 4, height: 4).padding(.leading, 5)
+                        }
+                case .minimalAccentBar:
+                    VStack(spacing: 0) {
+                        headerColor.frame(height: 2.5)
+                        HStack {
+                            RoundedRectangle(cornerRadius: 1).fill(lineColor.opacity(0.65)).frame(width: 16, height: 2.5)
+                            Spacer()
+                            Circle().fill(headerColor.opacity(0.85)).frame(width: 6, height: 6)
+                        }
+                        .padding(.horizontal, 4)
+                        .frame(height: 10)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(lineColor.opacity(0.55))
+                        .frame(width: 32, height: 2.5)
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(lineColor.opacity(0.28))
+                        .frame(width: 24, height: 2.5)
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(lineColor.opacity(0.20))
+                        .frame(width: 28, height: 2.5)
+                }
+                .padding(.horizontal, 5)
+                .padding(.top, style.headerStyle == .pasteFloating ? 6 : 5)
+                Spacer(minLength: 0)
+            }
+
+            if style.headerStyle == .pasteFloating || style.headerStyle == .midnightGradient {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 10, height: 10)
+                    .overlay(
+                        Circle().fill(headerColor).frame(width: 6, height: 6)
+                    )
+                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 1)
+                    .padding(.top, 8)
+                    .padding(.trailing, 3.5)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 0.5)
+        )
+        .overlay {
+            if selected {
+                let ringShape = RoundedRectangle(cornerRadius: corner + 1.5, style: .continuous)
+                Group {
+                    if style == .midnight {
+                        ringShape.strokeBorder(
+                            LinearGradient(
+                                colors: [accent, themedColor(NSColor(srgbRed: 0.22, green: 0.78, blue: 0.98, alpha: 1))],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.5
+                        )
+                    } else {
+                        ringShape.strokeBorder(accent, lineWidth: 1.5)
+                    }
+                }
+                .padding(-2)
+            }
+        }
     }
 }

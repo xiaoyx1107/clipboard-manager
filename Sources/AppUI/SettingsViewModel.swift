@@ -43,8 +43,8 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
     public var preferredHeight: CGFloat {
         switch self {
         case .general: return 270
-        case .appearance: return 275
-        case .privacy: return 460
+        case .appearance: return 620
+        case .privacy: return 540
         case .collections: return 360
         case .permissions: return 190
         case .updates: return 430
@@ -145,6 +145,8 @@ public final class SettingsViewModel: ObservableObject {
     public var onPanelHeightChanged: (() -> Void)?
     /// Keeps the native preference toolbar window title and height synced with the active tab.
     public var onSelectedTabChanged: ((SettingsTab) -> Void)?
+    /// Clears in-memory favicon slots when the user clears the favicon disk cache.
+    public var onFaviconCacheCleared: (() -> Void)?
 
     private nonisolated(unsafe) var inlineHotkeyMonitor: Any?
     private var pinboardsSubscription: AnyCancellable?
@@ -196,6 +198,11 @@ public final class SettingsViewModel: ObservableObject {
         if let inlineHotkeyMonitor { NSEvent.removeMonitor(inlineHotkeyMonitor) }
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
         accessibilityPollTimer?.invalidate()
+    }
+
+    public func clearFaviconCache() {
+        environment.favicons.clearCache()
+        onFaviconCacheCleared?()
     }
 
     public func refreshAccessibilityStatus() {

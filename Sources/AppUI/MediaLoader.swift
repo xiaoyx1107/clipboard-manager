@@ -11,11 +11,19 @@ public final class MediaLoader {
     private var thumbnailSlots: [UUID: MediaSlot] = [:]
     private var fileIconSlots: [UUID: MediaSlot] = [:]
     private var sourceIconSlots: [String: MediaSlot] = [:]
+    private var faviconSlots: [String: MediaSlot] = [:]
     private let emptySlot = MediaSlot()
+    private let favicons: FaviconService
     private typealias ThumbnailRequest = (id: UUID, path: String)
     private var pendingThumbnails: [UUID: String] = [:]
     private var preferredThumbnails: [ThumbnailRequest] = []
     private var activeThumbnails = 0
+    private var pendingFaviconHosts: [String] = []
+    private var activeFavicons = 0
+
+    public init(favicons: FaviconService = FaviconService()) {
+        self.favicons = favicons
+    }
 
     public func thumbnailSlot(for id: UUID) -> MediaSlot {
         if let slot = thumbnailSlots[id] { return slot }
@@ -37,6 +45,80 @@ public final class MediaLoader {
         let slot = MediaSlot()
         sourceIconSlots[bundleID] = slot
         return slot
+    }
+
+    /// Returns a per-host favicon slot, pre-populating synchronously from disk cache when available
+    /// so previously seen website icons render immediately on the first frame.
+    public func faviconSlot(forURL rawURL: String?) -> MediaSlot {
+        guard let rawURL, let host = FaviconService.publicHost(from: rawURL) else { return emptySlot }
+        if let slot = faviconSlots[host] { return slot }
+        let slot = MediaSlot()
+        if let cached = favicons.cachedImage(forHost: host) {
+            slot.faviconStyle = FaviconService.analyzeVisualStyle(of: cached)
+            slot.image = cached
+        }
+        faviconSlots[host] = slot
+        return slot
+    }
+
+    public func faviconSlot(forHost host: String) -> MediaSlot {
+        if let slot = faviconSlots[host] { return slot }
+        let slot = MediaSlot()
+        faviconSlots[host] = slot
+        return slot
+    }
+
+    func requestFavicon(for item: ClipItemDTO, enabled: Bool) {
+        guard enabled, item.type == .link else { return }
+        let raw = item.plainText ?? item.previewText
+        guard let host = FaviconService.publicHost(from: raw) else { return }
+        let slot = faviconSlot(forURL: raw)
+        guard slot.image == nil, !slot.isLoading, !slot.failed else { return }
+        if !pendingFaviconHosts.contains(host) {
+            pendingFaviconHosts.append(host)
+        }
+        startFavicons()
+    }
+
+    public func clearFavicons() {
+        favicons.clearCache()
+        pendingFaviconHosts.removeAll()
+        for slot in faviconSlots.values {
+            slot.image = nil
+            slot.isLoading = false
+            slot.failed = false
+        }
+        faviconSlots.removeAll()
+    }
+
+    private func startFavicons() {
+        while activeFavicons < 4, !pendingFaviconHosts.isEmpty {
+            let host = pendingFaviconHosts.removeFirst()
+            let slot = faviconSlot(forHost: host)
+            guard slot.image == nil, !slot.isLoading, !slot.failed else { continue }
+            slot.isLoading = true
+            activeFavicons += 1
+            let service = favicons
+            Task { [weak self] in
+                let result: (NSImage, FaviconVisualStyle)? = await {
+                    guard let icon = await service.fetchFavicon(forHost: host) else { return nil }
+                    let style = FaviconService.analyzeVisualStyle(of: icon)
+                    return (icon, style)
+                }()
+                guard let self else { return }
+                self.activeFavicons -= 1
+                if self.faviconSlots[host] === slot {
+                    if let (icon, style) = result {
+                        slot.faviconStyle = style
+                        slot.image = icon
+                    } else {
+                        slot.failed = true
+                    }
+                    slot.isLoading = false
+                }
+                self.startFavicons()
+            }
+        }
     }
 
     /// Drops slots for items no longer listed, so their images are freed.
@@ -149,6 +231,7 @@ public final class MediaLoader {
 public final class MediaSlot: ObservableObject {
     @Published public var image: NSImage?
     var sourceHue: CGFloat?
+    var faviconStyle: FaviconVisualStyle = .standard
     var isLoading = false
     var failed = false
 }

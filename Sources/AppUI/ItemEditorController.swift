@@ -44,11 +44,20 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     private var selectionSubscription: AnyCancellable?
     private var itemsSubscription: AnyCancellable?
     private var accessibilitySubscription: AnyCancellable?
+    private var appearanceSubscription: AnyCancellable?
 
     private static let headerHeight: CGFloat = 40
     private static let footerHeight: CGFloat = 24
     private static let arrowHeight: CGFloat = 9
-    private static let cornerRadius: CGFloat = 14
+    private static let cornerRadius: CGFloat = 15
+
+    private var activeAppearance: PanelAppearance {
+        viewModel.environment.preferences.panelAppearance
+    }
+
+    private var activeTheme: PanelThemeStyle {
+        activeAppearance.theme
+    }
 
     public init(viewModel: HistoryViewModel, panelController: PanelController? = nil) {
         self.viewModel = viewModel
@@ -59,8 +68,13 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         accessibilitySubscription = DisplayAccessibilityState.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.isVisible else { return }
-                self.headerBar?.backgroundColor = self.headerNSColor(for: self.item)
-                self.bubbleView?.refreshAppearance()
+                self.applyThemeStyling()
+            }
+        }
+        appearanceSubscription = viewModel.environment.preferences.$panelAppearance.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.panel != nil else { return }
+                self.applyThemeStyling()
             }
         }
     }
@@ -289,8 +303,8 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
             ? NSFont.monospacedSystemFont(ofSize: max(12, fontSize), weight: .regular)
             : NSFont.systemFont(ofSize: max(13, fontSize))
 
-        headerBar.backgroundColor = headerNSColor(for: item)
         headerBar.titleLabel.stringValue = headerTitle(for: item)
+        applyThemeStyling()
 
         imageView.image = nil
         swatchView.isHidden = true
@@ -581,8 +595,27 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
 
     private func headerNSColor(for item: ClipItemDTO?) -> NSColor {
         let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let hue = item?.sourceBundleID.flatMap { viewModel.media.sourceIconSlot(forBundleID: $0).sourceHue }
-        return CardSourcePalette.nsColor(forHue: hue, increaseContrast: increaseContrast)
+        let sampledHue = item?.sourceBundleID.flatMap { viewModel.media.sourceIconSlot(forBundleID: $0).sourceHue }
+        let hue = item.flatMap {
+            CardSourcePalette.resolvedHue(
+                sourceHue: sampledHue,
+                bundleID: $0.sourceBundleID,
+                contentType: $0.type
+            )
+        } ?? sampledHue
+        return activeTheme.headerNSColor(forHue: hue, increaseContrast: increaseContrast)
+    }
+
+    private func applyThemeStyling() {
+        let appearance = activeAppearance
+        let theme = appearance.theme
+        panel?.appearance = appearance.preferredAppearance
+        bubbleView?.apply(theme: theme)
+        headerBar?.apply(theme: theme, accentColor: headerNSColor(for: item))
+        textView?.textColor = theme.primaryTextNSColor
+        textView?.insertionPointColor = theme.selectionAccentNSColor
+        footerLabel?.textColor = theme.secondaryTextNSColor
+        hintLabel?.textColor = theme.secondaryTextNSColor
     }
 
     private func updateFooter() {
@@ -908,18 +941,14 @@ private final class EditorTextView: NSTextView {
     }
 }
 
-/// Colored header bar matching `ItemCardView`'s card top bar, holding compact action pills.
+/// Colored header bar matching `ItemCardView`'s active theme header, holding compact action pills.
 private final class PopoverHeaderView: NSView {
     let titleLabel: NSTextField
-    private var controls: [NSButton] = []
-    var backgroundColor: NSColor = .controlAccentColor {
-        didSet {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer?.backgroundColor = backgroundColor.cgColor
-            CATransaction.commit()
-        }
-    }
+    private var controls: [PillButton] = []
+    private let topStripe = CALayer()
+    private let bottomDivider = CALayer()
+    private var currentTheme: PanelThemeStyle = .paste
+    private var currentAccentColor: NSColor = .controlAccentColor
 
     override init(frame frameRect: NSRect) {
         titleLabel = NSTextField(labelWithString: "")
@@ -928,19 +957,77 @@ private final class PopoverHeaderView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = backgroundColor.cgColor
+        layer?.addSublayer(topStripe)
+        layer?.addSublayer(bottomDivider)
         addSubview(titleLabel)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    func apply(theme: PanelThemeStyle, accentColor: NSColor) {
+        currentTheme = theme
+        currentAccentColor = accentColor
+        refreshHeaderAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshHeaderAppearance()
+    }
+
+    private func refreshHeaderAppearance() {
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            switch currentTheme.headerStyle {
+            case .pasteFloating, .editorialBand, .midnightGradient:
+                let ink = PanelThemeStyle.headerInk(on: currentAccentColor)
+                layer?.backgroundColor = currentAccentColor.cgColor
+                topStripe.isHidden = true
+                bottomDivider.isHidden = false
+                bottomDivider.backgroundColor = currentTheme == .midnight
+                    ? currentAccentColor.lightened(by: 0.34).withAlphaComponent(0.70).cgColor
+                    : NSColor.black.withAlphaComponent(0.10).cgColor
+                titleLabel.textColor = ink.primary
+                let pillStyle: PillButton.Tone = ink.isDarkInk ? .onLightHeader : .onDarkHeader
+                controls.forEach { $0.tone = pillStyle }
+            case .frostedTint:
+                layer?.backgroundColor = currentAccentColor.withAlphaComponent(dark ? (increaseContrast ? 0.34 : 0.24) : (increaseContrast ? 0.22 : 0.13)).cgColor
+                topStripe.isHidden = true
+                bottomDivider.isHidden = false
+                bottomDivider.backgroundColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.10).cgColor
+                titleLabel.textColor = currentTheme.primaryTextNSColor
+                let pillStyle: PillButton.Tone = dark ? .onDarkHeader : .onLightSurface
+                controls.forEach { $0.tone = pillStyle }
+            case .minimalAccentBar:
+                layer?.backgroundColor = NSColor.clear.cgColor
+                topStripe.isHidden = false
+                topStripe.backgroundColor = currentAccentColor.cgColor
+                bottomDivider.isHidden = false
+                bottomDivider.backgroundColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.09).cgColor
+                titleLabel.textColor = currentTheme.primaryTextNSColor
+                let pillStyle: PillButton.Tone = dark ? .onDarkHeader : .onLightSurface
+                controls.forEach { $0.tone = pillStyle }
+            }
+        }
+        CATransaction.commit()
+    }
+
     func setControls(_ views: [NSButton]) {
         controls.forEach { $0.removeFromSuperview() }
-        controls = views
+        controls = views.compactMap { $0 as? PillButton }
         views.forEach(addSubview)
     }
 
     func layoutControls() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        topStripe.frame = CGRect(x: 0, y: bounds.height - 3.0, width: bounds.width, height: 3.0)
+        bottomDivider.frame = CGRect(x: 0, y: 0, width: bounds.width, height: currentTheme == .midnight ? 1.0 : 0.5)
+        CATransaction.commit()
+
         var rightX = bounds.width - 8
         let height: CGFloat = 24
         for control in controls.reversed() where !control.isHidden {
@@ -978,11 +1065,16 @@ private final class PopoverHeaderView: NSView {
     }
 }
 
-/// High-contrast capsule button for the colored popover header.
-/// Secondary pills use a dark translucent scrim (>=7.8:1 with white text);
-/// the primary action uses a crisp white capsule with dark ink (>15:1).
+/// High-contrast capsule button for the themed popover header.
 private final class PillButton: NSButton {
+    enum Tone {
+        case onDarkHeader
+        case onLightHeader
+        case onLightSurface
+    }
+
     var isProminent = false { didSet { needsDisplay = true } }
+    var tone: Tone = .onDarkHeader { didSet { if oldValue != tone { needsDisplay = true } } }
     private var isHovered = false { didSet { if oldValue != isHovered { needsDisplay = true } } }
     private var tracking: NSTrackingArea?
 
@@ -1016,12 +1108,18 @@ private final class PillButton: NSButton {
         let path = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
 
         let foreground: NSColor
-        if isProminent {
+        switch (isProminent, tone) {
+        case (true, .onDarkHeader):
             let alpha: CGFloat = isHighlighted ? 0.84 : (isHovered ? 0.94 : 1.0)
             NSColor.white.withAlphaComponent(alpha).setFill()
             path.fill()
             foreground = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1.0)
-        } else {
+        case (true, .onLightHeader), (true, .onLightSurface):
+            let alpha: CGFloat = isHighlighted ? 0.78 : (isHovered ? 0.88 : 0.95)
+            NSColor(srgbRed: 0.11, green: 0.10, blue: 0.08, alpha: alpha).setFill()
+            path.fill()
+            foreground = .white
+        case (false, .onDarkHeader):
             let alpha: CGFloat = isHighlighted ? 0.36 : (isHovered ? 0.28 : 0.20)
             NSColor.black.withAlphaComponent(alpha).setFill()
             path.fill()
@@ -1031,6 +1129,16 @@ private final class PillButton: NSButton {
                 path.stroke()
             }
             foreground = .white
+        case (false, .onLightHeader):
+            let alpha: CGFloat = isHighlighted ? 0.24 : (isHovered ? 0.17 : 0.11)
+            NSColor.black.withAlphaComponent(alpha).setFill()
+            path.fill()
+            foreground = NSColor(srgbRed: 0.11, green: 0.09, blue: 0.03, alpha: 0.94)
+        case (false, .onLightSurface):
+            let alpha: CGFloat = isHighlighted ? 0.16 : (isHovered ? 0.11 : 0.07)
+            NSColor.black.withAlphaComponent(alpha).setFill()
+            path.fill()
+            foreground = NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 0.92)
         }
 
         if let image {
@@ -1099,8 +1207,9 @@ private final class SwatchPreviewView: NSView {
 private final class PopoverBubbleView: NSView {
     let containerView = NSView()
     private let arrowBridge = ArrowBridgeView()
-    let cornerRadius: CGFloat
+    var cornerRadius: CGFloat
     let arrowHeight: CGFloat
+    private var theme: PanelThemeStyle = .paste
     var arrowX: CGFloat = 124 {
         didSet {
             layoutBridge()
@@ -1125,6 +1234,13 @@ private final class PopoverBubbleView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var isOpaque: Bool { false }
+
+    func apply(theme: PanelThemeStyle) {
+        self.theme = theme
+        cornerRadius = theme.cardCornerRadius
+        containerView.layer?.cornerRadius = cornerRadius
+        refreshAppearance()
+    }
 
     override func layout() {
         super.layout()
@@ -1152,7 +1268,7 @@ private final class PopoverBubbleView: NSView {
             let fill = surfaceFill(dark: dark, reduceTransparency: reduceTransparency)
             let stroke = surfaceStroke(dark: dark, increaseContrast: increaseContrast)
             containerView.layer?.backgroundColor = fill.cgColor
-            containerView.layer?.borderWidth = increaseContrast ? 1.0 : 0.5
+            containerView.layer?.borderWidth = increaseContrast ? 1.0 : 0.75
             containerView.layer?.borderColor = stroke.cgColor
             arrowBridge.layer?.backgroundColor = fill.cgColor
         }
@@ -1171,16 +1287,16 @@ private final class PopoverBubbleView: NSView {
     }
 
     private func surfaceFill(dark: Bool, reduceTransparency: Bool) -> NSColor {
-        let alpha: CGFloat = reduceTransparency ? 1.0 : 0.98
-        return dark
-            ? NSColor(srgbRed: 0.16, green: 0.165, blue: 0.185, alpha: alpha)
-            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: alpha)
+        let base = theme.cardFillNSColor(dark: dark, reduceTransparency: true)
+        return base.withAlphaComponent(reduceTransparency ? 1.0 : 0.98)
     }
 
     private func surfaceStroke(dark: Bool, increaseContrast: Bool) -> NSColor {
-        dark
-            ? NSColor.white.withAlphaComponent(increaseContrast ? 0.36 : 0.18)
-            : NSColor.black.withAlphaComponent(increaseContrast ? 0.28 : 0.12)
+        var resolved = NSColor.white.withAlphaComponent(0.18)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = theme.cardBorderNSColor(increaseContrast: increaseContrast)
+        }
+        return resolved
     }
 
     override func draw(_ dirtyRect: NSRect) {

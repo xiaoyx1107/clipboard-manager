@@ -12,23 +12,27 @@ public final class AppEnvironment {
     public let stack: StackEngine
     public let recording: RecordingState
     public let retention: RetentionScheduler
-    public let preferences = PanelPreferences()
+    public let preferences: PanelPreferences
     public let collections: CollectionsController
     public let updater: UpdateService
+    public let favicons: FaviconService
 
     /// Frontmost app captured when the panel opens or a text item is created; paste target.
     public var targetApp: NSRunningApplication?
 
-    public init(store: ClipStore, updater: UpdateService? = nil) {
+    public init(store: ClipStore, updater: UpdateService? = nil, defaults: UserDefaults = .standard) {
         self.store = store
         monitor = ClipboardMonitor(store: store)
         pasteService = PasteService(store: store, monitor: monitor)
-        stack = StackEngine(persistURL: store.stack.payloads.directory.deletingLastPathComponent().appendingPathComponent("stack.json"))
+        let baseDir = store.stack.payloads.directory.deletingLastPathComponent()
+        stack = StackEngine(persistURL: baseDir.appendingPathComponent("stack.json"))
         stack.restore { store.item(id: $0) }
         pasteService.observeStack(stack)
         recording = RecordingState(monitor: monitor)
         retention = RetentionScheduler(store: store, monitor: monitor, stack: stack)
+        preferences = PanelPreferences(defaults: defaults)
         collections = CollectionsController(store: store)
         self.updater = updater ?? UpdateService()
+        favicons = FaviconService(cacheDirectory: baseDir.appendingPathComponent("favicons-v2", isDirectory: true))
     }
 }

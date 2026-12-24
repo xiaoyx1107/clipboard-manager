@@ -1,41 +1,59 @@
 import AppKit
 import Foundation
 
-struct PanelAppearance {
-    static let transparencyRange = 0.0...0.8
-    static let defaultTransparency = 0.65
-    static let systemTint = NSColor(name: nil) { appearance in
-        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        return dark
-            ? NSColor(srgbRed: 0.065, green: 0.075, blue: 0.10, alpha: 1)
-            : NSColor(srgbRed: 0.97, green: 0.98, blue: 0.99, alpha: 1)
+package struct PanelAppearance: Equatable {
+    package static let transparencyRange = 0.0...0.8
+    package static let defaultTransparency = PanelThemeStyle.paste.defaultTransparency
+    package static let systemTint = PanelThemeStyle.paste.panelTintColor
+
+    private static let themeKey = "panelThemeStyle"
+    private static let appearanceModeKey = "panelAppearanceMode"
+    private static let colorKey = "panelBackgroundColor"
+    private static let customTransparencyKey = "panelCustomTransparency"
+    private static let legacyTransparencyKey = "panelBackgroundTransparency"
+
+    package var theme: PanelThemeStyle
+    package var appearanceMode: ThemeAppearanceMode
+    /// Optional user color override. `nil` uses the active theme's curated shelf tint.
+    package var color: NSColor?
+    /// Optional user transparency override. `nil` uses the active theme's curated transparency.
+    package var customTransparency: Double?
+
+    package var transparency: Double {
+        get { customTransparency ?? theme.defaultTransparency }
+        set {
+            let clamped = min(max(newValue, Self.transparencyRange.lowerBound), Self.transparencyRange.upperBound)
+            customTransparency = clamped
+        }
     }
 
-    private static let colorKey = "panelBackgroundColor"
-    private static let transparencyKey = "panelBackgroundTransparency"
+    package var hasCustomOverrides: Bool {
+        color != nil || customTransparency != nil
+    }
 
-    var color: NSColor?
-    var transparency: Double
-
-    var tint: NSColor {
+    package var tint: NSColor {
         effectiveTint(
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         )
     }
 
-    func effectiveTint(reduceTransparency: Bool, increaseContrast: Bool) -> NSColor {
+    package func effectiveTint(reduceTransparency: Bool, increaseContrast: Bool) -> NSColor {
+        let baseColor = color ?? theme.panelTintColor
         if reduceTransparency {
-            return (color ?? NSColor.windowBackgroundColor).withAlphaComponent(1.0)
+            return baseColor.withAlphaComponent(1.0)
         }
         let baseAlpha = 1 - transparency
-        let alpha = increaseContrast ? min(1.0, baseAlpha + 0.18) : baseAlpha
-        return (color ?? Self.systemTint).withAlphaComponent(alpha)
+        let alpha = increaseContrast ? min(1.0, baseAlpha + 0.16) : baseAlpha
+        return baseColor.withAlphaComponent(alpha)
     }
 
-    /// Forces a legible light or dark appearance when a custom tint dominates the panel,
-    /// preventing white-on-white or black-on-black toolbar controls.
-    var preferredAppearance: NSAppearance? {
+    /// Resolves the panel's NSAppearance: explicit Light/Dark mode wins first; otherwise follows macOS
+    /// unless a strong custom tint color dominates the shelf (preventing illegible toolbar controls).
+    package var preferredAppearance: NSAppearance? {
+        if let explicit = appearanceMode.nsAppearance {
+            return explicit
+        }
         guard let color else { return nil }
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let opacity = reduceTransparency ? 1.0 : (1 - transparency)
@@ -43,22 +61,66 @@ struct PanelAppearance {
         return NSAppearance(named: color.wcagLuminance > 0.42 ? .aqua : .darkAqua)
     }
 
-    init(defaults: UserDefaults = .standard) {
+    package init(defaults: UserDefaults = .standard) {
+        if let rawTheme = defaults.string(forKey: Self.themeKey),
+           let parsedTheme = PanelThemeStyle(rawValue: rawTheme) {
+            theme = parsedTheme
+        } else {
+            theme = .paste
+        }
+
+        if let rawMode = defaults.string(forKey: Self.appearanceModeKey),
+           let parsedMode = ThemeAppearanceMode(rawValue: rawMode) {
+            appearanceMode = parsedMode
+        } else {
+            appearanceMode = .system
+        }
+
         color = defaults.data(forKey: Self.colorKey).flatMap {
             try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSColor.self, from: $0)
         }
-        let stored = defaults.object(forKey: Self.transparencyKey) as? Double ?? Self.defaultTransparency
-        transparency = Self.transparencyRange.contains(stored) ? stored : Self.defaultTransparency
+
+        if let stored = defaults.object(forKey: Self.customTransparencyKey) as? Double,
+           Self.transparencyRange.contains(stored) {
+            customTransparency = stored
+        } else if let legacy = defaults.object(forKey: Self.legacyTransparencyKey) as? Double,
+                  Self.transparencyRange.contains(legacy),
+                  abs(legacy - 0.65) > 0.001 {
+            // Preserve non-default transparency customized in older builds; let untouched defaults adopt the new theme.
+            customTransparency = legacy
+        } else {
+            customTransparency = nil
+        }
     }
 
-    mutating func reset() {
+    /// Switches theme cleanly and clears custom tint/transparency overrides so the new theme shines immediately.
+    package mutating func selectTheme(_ newTheme: PanelThemeStyle) {
+        theme = newTheme
         color = nil
-        transparency = Self.defaultTransparency
+        customTransparency = nil
     }
 
-    func save(to defaults: UserDefaults = .standard) {
+    package mutating func reset() {
+        color = nil
+        customTransparency = nil
+    }
+
+    package mutating func resetAll() {
+        theme = .paste
+        appearanceMode = .system
+        color = nil
+        customTransparency = nil
+    }
+
+    package func save(to defaults: UserDefaults = .standard) {
+        defaults.set(theme.rawValue, forKey: Self.themeKey)
+        defaults.set(appearanceMode.rawValue, forKey: Self.appearanceModeKey)
         let data = color.flatMap { try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true) }
         defaults.set(data, forKey: Self.colorKey)
-        defaults.set(transparency, forKey: Self.transparencyKey)
+        if let customTransparency {
+            defaults.set(customTransparency, forKey: Self.customTransparencyKey)
+        } else {
+            defaults.removeObject(forKey: Self.customTransparencyKey)
+        }
     }
 }

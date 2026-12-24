@@ -13,15 +13,29 @@ public enum PanelPreviewRenderer {
         let fileManager = FileManager.default
         let scratch = fileManager.temporaryDirectory
             .appendingPathComponent("clipdeck-preview-\(UUID().uuidString)", isDirectory: true)
+        let previewSuiteName = "com.clipdeck.preview.\(UUID().uuidString)"
+        let previewDefaults = UserDefaults(suiteName: previewSuiteName) ?? .standard
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: previewSuiteName)
+        }
         do {
             try fileManager.createDirectory(at: scratch, withIntermediateDirectories: true)
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
-            let sample = HistoryViewModel(environment: AppEnvironment(store: try ClipStore(directory: scratch)))
+            let sample = HistoryViewModel(
+                environment: AppEnvironment(store: try ClipStore(directory: scratch), defaults: previewDefaults)
+            )
             try seed(store: sample.environment.store)
             sample.refresh()
+            seedSampleAppIcons(into: sample.media)
+            seedSampleFavicons(into: sample.media)
 
-            let empty = HistoryViewModel(environment: AppEnvironment(store: try ClipStore(directory: scratch.appendingPathComponent("empty"))))
+            let empty = HistoryViewModel(
+                environment: AppEnvironment(
+                    store: try ClipStore(directory: scratch.appendingPathComponent("empty")),
+                    defaults: previewDefaults
+                )
+            )
 
             // Same controller instance is fine: the panel is never shown.
             let controller = PanelController(viewModel: sample)
@@ -29,38 +43,61 @@ public enum PanelPreviewRenderer {
 
             // Same size as the live panel: full width, 30% of the screen height.
             let full = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
-            let strip = CGSize(width: min(full.width, 1920), height: full.height * 0.30)
+            let strip = CGSize(width: min(full.width, 1600), height: full.height * 0.30)
             let narrow = CGSize(width: 1000, height: strip.height)
-            let outputs: [(String, NSAppearance.Name, CGSize, HistoryViewModel)] = [
-                ("strip-dark", .darkAqua, strip, sample),
-                ("strip-light", .aqua, strip, sample),
-                ("small-dark", .darkAqua, narrow, sample),
-                ("empty-dark", .darkAqua, strip, empty),
+            let outputs: [(String, PanelThemeStyle, NSAppearance.Name, CGSize, HistoryViewModel)] = [
+                ("paste-dark", .paste, .darkAqua, strip, sample),
+                ("paste-light", .paste, .aqua, strip, sample),
+                ("liquidGlass-dark", .liquidGlass, .darkAqua, strip, sample),
+                ("liquidGlass-light", .liquidGlass, .aqua, strip, sample),
+                ("minimal-light", .minimal, .aqua, strip, sample),
+                ("minimal-dark", .minimal, .darkAqua, strip, sample),
+                ("paper-light", .paper, .aqua, strip, sample),
+                ("paper-dark", .paper, .darkAqua, strip, sample),
+                ("midnight-dark", .midnight, .darkAqua, strip, sample),
+                ("small-paste-dark", .paste, .darkAqua, narrow, sample),
+                ("empty-paste-dark", .paste, .darkAqua, strip, empty),
             ]
             for (index, entry) in outputs.enumerated() {
-                entry.3.searchExpanded = entry.0 == "small-dark"
-                // Offscreen rendering cannot capture the desktop blur. Use the
-                // live tint over a diffuse backdrop in both appearances.
-                let dark = entry.1 == .darkAqua
-                let background = entry.3.environment.preferences.panelAppearance
+                let (label, theme, appearanceName, size, vm) = entry
+                vm.environment.preferences.panelAppearance.selectTheme(theme)
+                vm.environment.preferences.panelAppearance.appearanceMode = appearanceName == .darkAqua ? .dark : .light
+                vm.searchExpanded = label == "small-paste-dark"
+                let dark = appearanceName == .darkAqua
+                let background = vm.environment.preferences.panelAppearance
                 let backdrop = dark
-                    ? [Color(red: 0.28, green: 0.19, blue: 0.18), Color(white: 0.15), Color(red: 0.17, green: 0.21, blue: 0.30)]
-                    : [Color(red: 0.96, green: 0.87, blue: 0.76), Color(white: 0.90), Color(red: 0.74, green: 0.83, blue: 0.94)]
-                let shape = RoundedRectangle(cornerRadius: PanelController.cornerRadius, style: .continuous)
-                let border: Color = dark ? .white.opacity(0.16) : .black.opacity(0.12)
-                let view = HistoryView(viewModel: entry.3, panelController: controller)
+                    ? [Color(red: 0.18, green: 0.22, blue: 0.32), Color(white: 0.14), Color(red: 0.24, green: 0.18, blue: 0.28)]
+                    : [Color(red: 0.88, green: 0.91, blue: 0.97), Color(white: 0.93), Color(red: 0.95, green: 0.88, blue: 0.82)]
+                let shape = RoundedRectangle(cornerRadius: theme.panelCornerRadius, style: .continuous)
+                let border = Color(nsColor: theme.panelBorderColor(dark: dark, increaseContrast: false))
+                let view = HistoryView(viewModel: vm, panelController: controller)
                     .background(shape.fill(Color(nsColor: background.tint)))
                     .background(shape.fill(LinearGradient(colors: backdrop, startPoint: .leading, endPoint: .trailing)))
-                    .overlay(shape.strokeBorder(border, lineWidth: 0.5))
+                    .overlay(shape.strokeBorder(border, lineWidth: 0.75))
                     .padding(PanelController.margin)
-                    .background(Color(white: dark ? 0.2 : 0.7))
-                guard let png = render(view, size: entry.2, appearance: entry.1) else {
-                    FileHandle.standardError.write("render failed: \(entry.0)\n".data(using: .utf8)!)
+                    .background(Color(white: dark ? 0.16 : 0.78))
+                guard let png = render(view, size: size, appearance: appearanceName) else {
+                    FileHandle.standardError.write("render failed: \(label)\n".data(using: .utf8)!)
                     continue
                 }
-                let url = directory.appendingPathComponent("\(index)-\(entry.0).png")
+                let url = directory.appendingPathComponent("\(index)-\(label).png")
                 try png.write(to: url)
                 print("wrote \(url.path)")
+            }
+
+            // Also render the Settings → 外观 theme gallery for visual inspection.
+            sample.environment.preferences.panelAppearance.selectTheme(.paste)
+            let settingsVM = SettingsViewModel(environment: sample.environment)
+            settingsVM.selectedTab = .appearance
+            let settingsSize = CGSize(width: 520, height: SettingsTab.appearance.preferredHeight)
+            for (suffix, appearanceName, mode) in [("settings-appearance-dark", NSAppearance.Name.darkAqua, ThemeAppearanceMode.dark),
+                                                   ("settings-appearance-light", NSAppearance.Name.aqua, ThemeAppearanceMode.light)] {
+                sample.environment.preferences.panelAppearance.appearanceMode = mode
+                if let png = render(SettingsView(settings: settingsVM), size: settingsSize, appearance: appearanceName) {
+                    let url = directory.appendingPathComponent("\(suffix).png")
+                    try png.write(to: url)
+                    print("wrote \(url.path)")
+                }
             }
 
             try? fileManager.removeItem(at: scratch)
@@ -145,6 +182,12 @@ public enum PanelPreviewRenderer {
             _ = try add(.image, "", preview: "图片 640 × 400", app: "com.apple.Preview", name: "预览",
                         payload: png, ext: "png", uti: "public.png")
         }
+        _ = try add(.link, "https://dash.cloudflare.com/0665b14d1bcb76272d2d8a434990e9a/workers/services/view/qdii/production",
+                    app: "com.google.Chrome", name: "Google Chrome")
+        _ = try add(.link, "https://colab.research.google.com/drive/1E0ZLbK3_NiqF8wDEbDj6aVvVWLd1xu7D?authuser=3#scrollTo=c02",
+                    app: "com.google.Chrome", name: "Google Chrome")
+        _ = try add(.link, "https://github.com/l0ng-ai/openidea/releases",
+                    app: "com.google.Chrome", name: "Google Chrome")
         _ = try add(.color, "#0A84FF", app: "com.sketchapp.xcode", name: "Sketch")
         _ = try add(.link, "https://developer.apple.com/documentation/swiftui/view/fetchrequest(animate:transaction:)-7wijo",
                     app: "com.apple.Safari", name: "Safari")
@@ -159,6 +202,126 @@ public enum PanelPreviewRenderer {
         store.pin(itemID: pinned.id, to: board.id)
         store.pin(itemID: multi.id, to: board.id)
         store.pin(itemID: latest.id, to: board.id)
+    }
+
+    /// Populates crisp synthetic macOS-style app icons when offscreen sandboxing blocks system app icon lookup.
+    private static func seedSampleAppIcons(into media: MediaLoader) {
+        let specs: [(String, CGFloat, String, NSColor, NSColor)] = [
+            ("com.wiheads.paste", 1.0 / 12.0, "doc.on.clipboard.fill", NSColor(srgbRed: 1.0, green: 0.62, blue: 0.12, alpha: 1), NSColor(srgbRed: 0.90, green: 0.36, blue: 0.08, alpha: 1)),
+            ("com.tencent.xinWeChat", 4.0 / 12.0, "message.fill", NSColor(srgbRed: 0.24, green: 0.80, blue: 0.38, alpha: 1), NSColor(srgbRed: 0.08, green: 0.62, blue: 0.26, alpha: 1)),
+            ("com.apple.Safari", 6.0 / 12.0, "safari.fill", NSColor(srgbRed: 0.20, green: 0.72, blue: 0.98, alpha: 1), NSColor(srgbRed: 0.08, green: 0.44, blue: 0.92, alpha: 1)),
+            ("com.sketchapp.xcode", 2.0 / 12.0, "diamond.fill", NSColor(srgbRed: 1.0, green: 0.82, blue: 0.16, alpha: 1), NSColor(srgbRed: 0.95, green: 0.58, blue: 0.04, alpha: 1)),
+            ("com.apple.Preview", 0.0 / 12.0, "photo.fill", NSColor(srgbRed: 0.95, green: 0.36, blue: 0.42, alpha: 1), NSColor(srgbRed: 0.78, green: 0.18, blue: 0.28, alpha: 1)),
+            ("com.apple.finder", 7.0 / 12.0, "folder.fill", NSColor(srgbRed: 0.26, green: 0.62, blue: 1.0, alpha: 1), NSColor(srgbRed: 0.10, green: 0.40, blue: 0.88, alpha: 1)),
+            ("com.apple.dt.Xcode", 7.0 / 12.0, "hammer.fill", NSColor(srgbRed: 0.18, green: 0.56, blue: 0.98, alpha: 1), NSColor(srgbRed: 0.12, green: 0.32, blue: 0.82, alpha: 1)),
+            ("com.google.Chrome", 2.0 / 12.0, "globe", NSColor(srgbRed: 1.0, green: 0.80, blue: 0.14, alpha: 1), NSColor(srgbRed: 0.94, green: 0.58, blue: 0.05, alpha: 1)),
+            ("com.apple.Notes", 2.0 / 12.0, "note.text", NSColor(srgbRed: 0.99, green: 0.80, blue: 0.18, alpha: 1), NSColor(srgbRed: 0.90, green: 0.64, blue: 0.06, alpha: 1)),
+            ("com.apple.MobileSMS", 3.0 / 12.0, "bubble.left.fill", NSColor(srgbRed: 0.30, green: 0.85, blue: 0.42, alpha: 1), NSColor(srgbRed: 0.14, green: 0.68, blue: 0.26, alpha: 1)),
+        ]
+        for (bundleID, hue, symbol, top, bottom) in specs {
+            let slot = media.sourceIconSlot(forBundleID: bundleID)
+            slot.sourceHue = hue
+            slot.image = makeSampleAppIcon(symbol: symbol, top: top, bottom: bottom)
+        }
+    }
+
+    private static func seedSampleFavicons(into media: MediaLoader) {
+        // 1. Opaque full-bleed app-style icon (Apple Developer)
+        let appleIcon = makeFullBleedSampleFavicon(
+            symbol: "swift",
+            top: NSColor(srgbRed: 0.98, green: 0.42, blue: 0.22, alpha: 1),
+            bottom: NSColor(srgbRed: 0.88, green: 0.22, blue: 0.14, alpha: 1)
+        )
+        let appleSlot = media.faviconSlot(forHost: "developer.apple.com")
+        appleSlot.faviconStyle = FaviconService.analyzeVisualStyle(of: appleIcon)
+        appleSlot.image = appleIcon
+
+        // 2. Transparent colorful logo (Google Colab orange infinity / CO)
+        let colabIcon = makeTransparentSymbolFavicon(
+            symbol: "infinity",
+            color: NSColor(srgbRed: 0.98, green: 0.62, blue: 0.08, alpha: 1)
+        )
+        let colabSlot = media.faviconSlot(forHost: "colab.research.google.com")
+        colabSlot.faviconStyle = FaviconService.analyzeVisualStyle(of: colabIcon)
+        colabSlot.image = colabIcon
+
+        // 3. Transparent colorful logo (Cloudflare orange cloud)
+        let cfIcon = makeTransparentSymbolFavicon(
+            symbol: "cloud.fill",
+            color: NSColor(srgbRed: 0.96, green: 0.50, blue: 0.12, alpha: 1)
+        )
+        let cfSlot = media.faviconSlot(forHost: "dash.cloudflare.com")
+        cfSlot.faviconStyle = FaviconService.analyzeVisualStyle(of: cfIcon)
+        cfSlot.image = cfIcon
+
+        // 4. Transparent dark monochrome logo (GitHub black icon -> triggers automatic light backing in Dark mode)
+        let ghIcon = makeTransparentSymbolFavicon(
+            symbol: "chevron.left.forwardslash.chevron.right",
+            color: NSColor(srgbRed: 0.09, green: 0.10, blue: 0.12, alpha: 1)
+        )
+        let ghSlot = media.faviconSlot(forHost: "github.com")
+        ghSlot.faviconStyle = FaviconService.analyzeVisualStyle(of: ghIcon)
+        ghSlot.image = ghIcon
+    }
+
+    private static func makeFullBleedSampleFavicon(symbol: String, top: NSColor, bottom: NSColor) -> NSImage {
+        let size = NSSize(width: 128, height: 128)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let rect = NSRect(origin: .zero, size: size)
+        NSGradient(starting: top, ending: bottom)?.draw(in: rect, angle: -90)
+        if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 56, weight: .semibold)
+                .applying(.init(hierarchicalColor: .white))
+            if let tinted = sym.withSymbolConfiguration(config) {
+                let s = tinted.size
+                tinted.draw(in: NSRect(x: (size.width - s.width) / 2, y: (size.height - s.height) / 2, width: s.width, height: s.height))
+            }
+        }
+        image.unlockFocus()
+        return image
+    }
+
+    private static func makeTransparentSymbolFavicon(symbol: String, color: NSColor) -> NSImage {
+        let size = NSSize(width: 128, height: 128)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 74, weight: .bold)
+                .applying(.init(hierarchicalColor: color))
+            if let tinted = sym.withSymbolConfiguration(config) {
+                let s = tinted.size
+                tinted.draw(in: NSRect(x: (size.width - s.width) / 2, y: (size.height - s.height) / 2, width: s.width, height: s.height))
+            }
+        }
+        image.unlockFocus()
+        return image
+    }
+
+    private static func makeSampleAppIcon(symbol: String, top: NSColor, bottom: NSColor) -> NSImage {
+        let size = NSSize(width: 88, height: 88)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let iconRect = NSRect(x: 6, y: 6, width: 76, height: 76)
+        let path = NSBezierPath(roundedRect: iconRect, xRadius: 18, yRadius: 18)
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+        NSGradient(starting: top, ending: bottom)?.draw(in: iconRect, angle: -90)
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.white.withAlphaComponent(0.28).setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+        if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 34, weight: .semibold)
+                .applying(.init(hierarchicalColor: .white))
+            if let tinted = sym.withSymbolConfiguration(config) {
+                let s = tinted.size
+                let target = NSRect(x: (size.width - s.width) / 2, y: (size.height - s.height) / 2, width: s.width, height: s.height)
+                tinted.draw(in: target)
+            }
+        }
+        image.unlockFocus()
+        return image
     }
 
     // MARK: - Navigation benchmark

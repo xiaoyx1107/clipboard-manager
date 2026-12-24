@@ -75,7 +75,7 @@ public final class HistoryViewModel: ObservableObject {
         statusNotice = nil
     }
 
-    public let media = MediaLoader()
+    public let media: MediaLoader
     public let tabReorder = CollectionReorderState(spacing: 4, fallbackSize: 72)
 
     /// The search box is a bare icon until used; true shows the field.
@@ -117,6 +117,7 @@ public final class HistoryViewModel: ObservableObject {
 
     public init(environment: AppEnvironment) {
         self.environment = environment
+        self.media = MediaLoader(favicons: environment.favicons)
         environment.retention.onItemsRemoved = { [weak self] _ in self?.refresh() }
         environment.monitor.onDidCapture = { [weak self] in
             guard let self, self.isPanelVisible else { return }

@@ -19,10 +19,12 @@ public struct HistoryView: View {
 
     /// Distance from the panel edge to the first card.
     public static let inset: CGFloat = 24
-    public static let spacing: CGFloat = 24
+    public static let spacing: CGFloat = 22
     public static let cardSide: CGFloat = 232
     /// Toolbar zone: search, tabs and the "more" menu, measured from the panel top.
-    public static let toolbarHeight: CGFloat = 58
+    public static let toolbarHeight: CGFloat = 56
+
+    private var theme: PanelThemeStyle { preferences.panelAppearance.theme }
 
     public init(viewModel: HistoryViewModel, panelController: PanelController) {
         self.viewModel = viewModel
@@ -78,12 +80,12 @@ public struct HistoryView: View {
                             Circle().fill(Color.orange).frame(width: 8, height: 8)
                             Text("已暂停")
                                 .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .fixedSize()
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 30)
-                        .background(HoverCapsuleBackdrop(isActive: true, activeTint: .systemOrange))
+                        .background(HoverCapsuleBackdrop(isActive: true, activeTint: .systemOrange, theme: theme))
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -93,10 +95,10 @@ public struct HistoryView: View {
 
                 Button { viewModel.promptNewCollection() } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(theme.primaryTextColor)
                         .frame(width: 30, height: 30)
-                        .background(HoverCapsuleBackdrop(isCircle: true))
+                        .background(HoverCapsuleBackdrop(isCircle: true, theme: theme))
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -122,9 +124,9 @@ public struct HistoryView: View {
 
     private var leadingStatus: some View {
         HStack(spacing: 8) {
-            Text("共 \(viewModel.items.count) 项")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+            Text("\(viewModel.items.count) 项")
+                .font(.system(size: 12, weight: .medium, design: theme == .midnight ? .monospaced : .default))
+                .foregroundStyle(theme.secondaryTextColor)
                 .monospacedDigit()
                 .fixedSize()
 
@@ -146,7 +148,7 @@ public struct HistoryView: View {
             iconColor = .orange
         case .info:
             icon = "info.circle.fill"
-            iconColor = .accentColor
+            iconColor = theme.selectionAccentColor
         }
         return HStack(spacing: 5) {
             Image(systemName: icon)
@@ -154,19 +156,19 @@ public struct HistoryView: View {
                 .foregroundStyle(iconColor)
             Text(notice.message)
                 .font(.system(size: 12))
-                .foregroundStyle(.primary)
+                .foregroundStyle(theme.primaryTextColor)
                 .lineLimit(1)
             if notice.canUndoDelete {
                 Button("撤销") { _ = viewModel.undoLastDelete() }
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(theme.selectionAccentColor)
                     .buttonStyle(.plain)
                     .help("撤销删除 (⌘Z)")
             }
             Button { viewModel.dismissStatusNotice() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryTextColor)
                     .frame(width: 16, height: 16)
                     .contentShape(Circle())
             }
@@ -176,12 +178,12 @@ public struct HistoryView: View {
         .padding(.horizontal, 9)
         .frame(height: 24)
         .background(
-            Color.primary.opacity(accessibility.increaseContrast ? 0.14 : 0.08),
+            theme.shortcutBadgeFill(increaseContrast: accessibility.increaseContrast),
             in: Capsule()
         )
         .overlay(
             Capsule().strokeBorder(
-                Color.primary.opacity(accessibility.increaseContrast ? 0.28 : 0.10),
+                theme.cardBorderColor(increaseContrast: accessibility.increaseContrast),
                 lineWidth: 0.5
             )
         )
@@ -208,18 +210,18 @@ public struct HistoryView: View {
                     .lineLimit(1)
                 Image(systemName: "xmark")
                     .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryTextColor)
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(theme.primaryTextColor)
             .padding(.horizontal, 9)
             .frame(height: 24)
             .background(
-                Color.accentColor.opacity(accessibility.increaseContrast ? 0.24 : 0.16),
+                theme.selectionAccentColor.opacity(accessibility.increaseContrast ? 0.24 : 0.16),
                 in: Capsule()
             )
             .overlay(
                 Capsule().strokeBorder(
-                    Color.accentColor.opacity(accessibility.increaseContrast ? 0.60 : 0.35),
+                    theme.selectionAccentColor.opacity(accessibility.increaseContrast ? 0.60 : 0.35),
                     lineWidth: 0.5
                 )
             )
@@ -266,11 +268,11 @@ public struct HistoryView: View {
             .padding(.horizontal, 10)
             .frame(width: viewModel.searchExpanded ? 216 : 0, height: 30)
             .background(
-                Capsule().fill(Color.primary.opacity(accessibility.increaseContrast ? 0.14 : 0.08))
+                Capsule().fill(theme.shortcutBadgeFill(increaseContrast: accessibility.increaseContrast))
             )
             .overlay(
                 Capsule().strokeBorder(
-                    Color.primary.opacity(accessibility.increaseContrast ? 0.32 : 0.14),
+                    theme.cardBorderColor(increaseContrast: accessibility.increaseContrast),
                     lineWidth: accessibility.increaseContrast ? 1.0 : 0.5
                 )
             )
@@ -280,10 +282,10 @@ public struct HistoryView: View {
             if !viewModel.searchExpanded {
                 Button { panelController.focusSearchField() } label: {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(theme.primaryTextColor)
                         .frame(width: 30, height: 30)
-                        .background(HoverCapsuleBackdrop(isCircle: true))
+                        .background(HoverCapsuleBackdrop(isCircle: true, theme: theme))
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -368,16 +370,16 @@ public struct HistoryView: View {
 
     private func collectionTabPill(_ collection: CollectionDTO, tint: Color, active: Bool, canReorder: Bool) -> some View {
         HStack(spacing: 6) {
-            Circle().fill(tint).frame(width: 9, height: 9)
+            Circle().fill(tint).frame(width: 8.5, height: 8.5)
             Text(collection.name)
                 .font(.system(size: 13.5, weight: active ? .semibold : .medium))
                 .lineLimit(1)
                 .fixedSize()
         }
-        .foregroundStyle(Color.primary)
-        .padding(.horizontal, 12)
+        .foregroundStyle(active ? theme.primaryTextColor : theme.primaryTextColor.opacity(0.84))
+        .padding(.horizontal, 13)
         .frame(height: 30)
-        .background(HoverCapsuleBackdrop(isActive: active))
+        .background(HoverCapsuleBackdrop(isActive: active, theme: theme))
         .contentShape(Capsule())
         .overlay {
             ReorderDragOverlay(
@@ -424,17 +426,18 @@ public struct HistoryView: View {
             HStack(spacing: 6) {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(active ? theme.selectionAccentColor : theme.secondaryTextColor)
                 }
                 Text(title)
                     .font(.system(size: 13.5, weight: active ? .semibold : .medium))
                     .lineLimit(1)
                     .fixedSize()
             }
-            .foregroundStyle(Color.primary)
-            .padding(.horizontal, 12)
+            .foregroundStyle(active ? theme.primaryTextColor : theme.primaryTextColor.opacity(0.84))
+            .padding(.horizontal, 13)
             .frame(height: 30)
-            .background(HoverCapsuleBackdrop(isActive: active))
+            .background(HoverCapsuleBackdrop(isActive: active, theme: theme))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -469,6 +472,32 @@ public struct HistoryView: View {
                 Button("清除筛选") { viewModel.clearFilters() }
             }
             Divider()
+            Menu("主题风格") {
+                ForEach(PanelThemeStyle.allCases) { style in
+                    Button {
+                        preferences.panelAppearance.selectTheme(style)
+                    } label: {
+                        if preferences.panelAppearance.theme == style {
+                            Label(style.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(style.displayName)
+                        }
+                    }
+                }
+                Divider()
+                ForEach(ThemeAppearanceMode.allCases) { mode in
+                    Button {
+                        preferences.panelAppearance.appearanceMode = mode
+                    } label: {
+                        if preferences.panelAppearance.appearanceMode == mode {
+                            Label(mode.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(mode.displayName)
+                        }
+                    }
+                }
+            }
+            Divider()
             Button(recording.isPaused ? "恢复记录" : "暂停记录") { viewModel.toggleRecording() }
                 .keyboardShortcut("m", modifiers: [.shift, .command])
             Button("清空全部历史…", role: .destructive) { viewModel.confirmClearHistory() }
@@ -484,13 +513,13 @@ public struct HistoryView: View {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(theme.primaryTextColor)
                     .frame(width: 30, height: 30)
-                    .background(HoverCapsuleBackdrop(isCircle: true))
+                    .background(HoverCapsuleBackdrop(isCircle: true, theme: theme))
                     .contentShape(Circle())
                 if viewModel.hasActiveFilters {
                     Circle()
-                        .fill(Color.accentColor)
+                        .fill(theme.selectionAccentColor)
                         .frame(width: 7, height: 7)
                         .offset(x: -3, y: 3)
                 }
@@ -540,8 +569,8 @@ public struct HistoryView: View {
 
     /// Scrolls requested, kept for the navigation benchmark.
     @MainActor static var scrollCount = 0
-    // Reserve room inside the scroll view for the focus ring at top/bottom.
-    static let ringInset: CGFloat = 6
+    // Reserve room inside the scroll view for the concentric focus ring & glow at top/bottom.
+    static let ringInset: CGFloat = 8
 
     private var cardStrip: some View {
         GeometryReader { geometry in
@@ -555,7 +584,7 @@ public struct HistoryView: View {
                     }
                 }
                 .overlay(alignment: .leading) {
-                    SelectionRings(selection: viewModel.selection, items: viewModel.items, side: side)
+                    SelectionRings(selection: viewModel.selection, items: viewModel.items, side: side, theme: theme)
                         .allowsHitTesting(false)
                 }
                 .padding(.horizontal, Self.inset)
@@ -622,6 +651,7 @@ public struct HistoryView: View {
 
     private func card(_ item: ClipItemDTO, side: CGFloat) -> some View {
         let shortcut = viewModel.items.prefix(9).firstIndex(where: { $0.id == item.id }).map { $0 + 1 }
+        let linkURL = item.type == .link ? (item.plainText ?? item.previewText) : nil
         return ItemCardView(
             item: item,
             selection: viewModel.selection,
@@ -629,10 +659,14 @@ public struct HistoryView: View {
             thumbnail: viewModel.media.thumbnailSlot(for: item.id),
             fileIcon: viewModel.media.fileIconSlot(for: item.id),
             sourceIcon: viewModel.media.sourceIconSlot(forBundleID: item.sourceBundleID),
+            favicon: viewModel.media.faviconSlot(forURL: linkURL),
             side: side,
             previewFontSize: CGFloat(preferences.cardPreviewFontSize),
             shortcutIndex: shortcut,
-            increaseContrast: accessibility.increaseContrast
+            theme: theme,
+            showFavicon: preferences.fetchLinkFavicons,
+            increaseContrast: accessibility.increaseContrast,
+            reduceTransparency: accessibility.reduceTransparency
         )
         .draggable(draggableValue(for: item))
         .onTapGesture(count: 2) {
@@ -642,8 +676,9 @@ public struct HistoryView: View {
         }
         .simultaneousGesture(TapGesture().onEnded { panelController.selectCard(item.id) })
         .contextMenu { cardContextMenu(for: item) }
-        .task(id: item.id) {
+        .task(id: "\(item.id.uuidString)-\(preferences.fetchLinkFavicons)") {
             viewModel.media.requestThumbnail(for: item)
+            viewModel.media.requestFavicon(for: item, enabled: preferences.fetchLinkFavicons)
             await viewModel.media.loadFileIcon(for: item)
         }
         .onDisappear { viewModel.media.cancelThumbnailRequest(for: item.id) }
@@ -800,24 +835,51 @@ private struct ScrollFollower: View {
     }
 }
 
-/// Accent rings on the selected card, and on every card of a multi-selection.
+/// Concentric accent rings on the selected card, and on every card of a multi-selection.
 /// Drawn in the strip's coordinates so the rings scroll with their cards.
 private struct SelectionRings: View {
     @ObservedObject var selection: SelectionModel
     let items: [ClipItemDTO]
     let side: CGFloat
+    let theme: PanelThemeStyle
+
+    private static let ringGap: CGFloat = 3.5
 
     var body: some View {
         let ids = selection.multiSelection.union([selection.selectedID].compactMap { $0 })
         let stride = side + HistoryView.spacing
+        let ringSize = side + Self.ringGap * 2
+        let concentricRadius = theme.cardCornerRadius + Self.ringGap
         ZStack(alignment: .leading) {
             ForEach(Array(ids), id: \.self) { id in
                 if let index = items.firstIndex(where: { $0.id == id }) {
-                    RoundedRectangle(cornerRadius: ItemCardView.cornerRadius, style: .continuous)
-                        .inset(by: -4)
-                        .stroke(Color.accentColor, lineWidth: selection.isSingle(id) ? 3 : 1.5)
-                        .frame(width: side, height: side)
-                        .offset(x: CGFloat(index) * stride)
+                    let isPrimary = selection.isSingle(id)
+                    let shape = RoundedRectangle(cornerRadius: concentricRadius, style: .continuous)
+                    Group {
+                        if theme == .midnight {
+                            shape.strokeBorder(
+                                LinearGradient(
+                                    colors: [theme.selectionAccentColor, theme.selectionSecondaryAccentColor],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: isPrimary ? theme.selectionStrokeWidth : 1.5
+                            )
+                        } else {
+                            shape.strokeBorder(
+                                theme.selectionAccentColor,
+                                lineWidth: isPrimary ? theme.selectionStrokeWidth : 1.5
+                            )
+                        }
+                    }
+                    .shadow(
+                        color: isPrimary && theme.selectionGlowRadius > 0
+                            ? theme.selectionAccentColor.opacity(theme.selectionGlowOpacity)
+                            : .clear,
+                        radius: isPrimary ? theme.selectionGlowRadius : 0
+                    )
+                    .frame(width: ringSize, height: ringSize)
+                    .offset(x: CGFloat(index) * stride - Self.ringGap)
                 }
             }
         }

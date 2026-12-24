@@ -660,6 +660,140 @@ struct HistoryChecks {
         )
         check(preUpdater.includePrereleases && !stableUpdater.includePrereleases,
               "UpdateService defaults prerelease channel based on current build channel")
+
+        // 5. Multi-theme persistence, appearance modes, override reset, and WCAG header contrast.
+        let themeSuiteName = "com.clipdeck.theme-tests.\(UUID().uuidString)"
+        let themeDefaults = UserDefaults(suiteName: themeSuiteName)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: themeSuiteName) }
+
+        var appearance = PanelAppearance(defaults: themeDefaults)
+        check(appearance.theme == .paste && appearance.appearanceMode == .system && !appearance.hasCustomOverrides,
+              "PanelAppearance defaults to Paste Classic following system appearance")
+
+        appearance.selectTheme(.midnight)
+        appearance.appearanceMode = .dark
+        appearance.transparency = 0.5
+        appearance.color = NSColor(srgbRed: 0.1, green: 0.12, blue: 0.2, alpha: 1)
+        appearance.save(to: themeDefaults)
+
+        let reloadedAppearance = PanelAppearance(defaults: themeDefaults)
+        check(reloadedAppearance.theme == .midnight
+              && reloadedAppearance.appearanceMode == .dark
+              && reloadedAppearance.hasCustomOverrides
+              && abs(reloadedAppearance.transparency - 0.5) < 0.001
+              && reloadedAppearance.preferredAppearance?.name == .darkAqua,
+              "PanelAppearance persists selected theme, appearance mode, and custom overrides")
+
+        var switched = reloadedAppearance
+        switched.selectTheme(.paper)
+        check(switched.theme == .paper && !switched.hasCustomOverrides && switched.color == nil,
+              "selecting a new theme clears custom tint/transparency overrides")
+
+        switched.appearanceMode = .light
+        check(switched.preferredAppearance?.name == .aqua, "light appearance mode resolves to Aqua")
+        switched.appearanceMode = .system
+        check(switched.preferredAppearance == nil, "system appearance mode without custom tint follows macOS")
+
+        // Verify Paste Gold chooses dark ink while Paste Blue chooses white ink (zero muddy olive-brown).
+        let goldHeader = PanelThemeStyle.paste.headerNSColor(forHue: 2.0 / 12.0, increaseContrast: false)
+        let blueHeader = PanelThemeStyle.paste.headerNSColor(forHue: 7.0 / 12.0, increaseContrast: false)
+        check(PanelThemeStyle.headerInk(on: goldHeader).isDarkInk
+              && !PanelThemeStyle.headerInk(on: blueHeader).isDarkInk,
+              "adaptive header ink uses dark text on sunny Paste Gold and white text on Paste Blue")
+
+        // 6. Link favicon privacy guard, HTML icon parser, normalization, and disk cache.
+        check(FaviconService.publicHost(from: "https://colab.research.google.com/drive/secret123?authuser=3") == "colab.research.google.com",
+              "publicHost strips paths, queries, and tokens leaving only host")
+        check(FaviconService.publicHost(from: "https://DASH.Cloudflare.com./abc") == "dash.cloudflare.com",
+              "publicHost lowercases and trims trailing dots")
+        check(FaviconService.publicHost(from: "http://localhost:3000/api") == nil
+              && FaviconService.publicHost(from: "http://127.0.0.1:8080") == nil
+              && FaviconService.publicHost(from: "http://192.168.1.10/admin") == nil
+              && FaviconService.publicHost(from: "https://my-mac.local/test") == nil
+              && FaviconService.publicHost(from: "file:///etc/hosts") == nil,
+              "publicHost blocks localhost, private/raw IPs, .local, and non-HTTP schemes")
+
+        check(FaviconService.isIsolatedSubdomain("thanks-settle-featured-doing.trycloudflare.com")
+              && !FaviconService.isIsolatedSubdomain("dash.cloudflare.com"),
+              "isIsolatedSubdomain isolates ephemeral tunnels while allowing regular subdomains")
+        check(FaviconService.parentDomain(of: "dash.cloudflare.com") == "cloudflare.com"
+              && FaviconService.parentDomain(of: "docs.example.co.uk") == "example.co.uk"
+              && FaviconService.parentDomain(of: "github.com") == nil
+              && FaviconService.parentDomain(of: "foo.trycloudflare.com") == nil,
+              "parentDomain resolves registrable parent domains safely")
+        check(!FaviconService.isSameSiteDestination(
+                requestedHost: "colab.research.google.com",
+                finalURL: URL(string: "https://accounts.google.com/ServiceLogin")
+              ) && FaviconService.isSameSiteDestination(
+                requestedHost: "cloudflare.com",
+                finalURL: URL(string: "https://www.cloudflare.com/")
+              ),
+              "isSameSiteDestination rejects unrelated auth/login redirects")
+
+        let sampleHTML = """
+        <html><head>
+          <link rel="icon" type="image/svg+xml" href="/logo.svg">
+          <link rel="shortcut icon" href="/favicon.ico">
+          <link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png">
+          <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+        </head><body></body></html>
+        """
+        let extracted = FaviconService.extractIconURLs(
+            fromHTML: sampleHTML,
+            baseURL: URL(string: "https://example.com/page")!
+        )
+        check(extracted.map(\.path) == ["/apple-touch-icon.png", "/assets/icon-32.png", "/favicon.ico"],
+              "extractIconURLs skips SVG and ranks high-res touch/PNG icons above ICO")
+
+        let tinyPNG = makePixelPNG(width: 16, height: 16)
+        let crispPNG = makePixelPNG(width: 64, height: 64)
+        check(FaviconService.normalizeIconPNG(from: tinyPNG, minPixelSize: 24) == nil
+              && FaviconService.normalizeIconPNG(from: crispPNG, minPixelSize: 24) != nil,
+              "normalizeIconPNG rejects 16px fallback placeholders when minPixelSize is 24")
+
+        // Verify disk cache persistence & clearing in an isolated directory.
+        let favDir = dir.appendingPathComponent("favicons-test", isDirectory: true)
+        try FileManager.default.createDirectory(at: favDir, withIntermediateDirectories: true)
+        let favService = FaviconService(cacheDirectory: favDir)
+        let digest = PayloadStore.sha256Hex(of: Data("github.com".utf8))
+        let normalized = FaviconService.normalizeIconPNG(from: crispPNG, minPixelSize: 16)!
+        try normalized.write(to: favDir.appendingPathComponent("\(digest).png"))
+        check(favService.cachedImage(forHost: "github.com") != nil,
+              "FaviconService reads cached PNG from disk by hashed host")
+        favService.clearCache()
+        check(favService.cachedImage(forHost: "github.com") == nil,
+              "FaviconService.clearCache removes cached icons")
+
+        check(FaviconService.displayTitle(for: "https://colab.research.google.com/drive/abc") == "Google Colab"
+              && FaviconService.displayTitle(for: "https://dash.cloudflare.com/123/workers") == "Cloudflare"
+              && FaviconService.displayHost(for: "https://www.github.com/a/b") == "github.com"
+              && FaviconService.displayPath(for: "https://github.com/a/b?x=1#top") == "a/b?x=1#top"
+              && FaviconService.displayPath(for: "https://github.com/") == nil,
+              "FaviconService produces clean site titles, bare hosts, and readable paths")
+
+        let opaqueImg = NSImage(data: crispPNG)!
+        let opaqueStyle = FaviconService.analyzeVisualStyle(of: opaqueImg)
+        check(opaqueStyle.isFullBleedOpaque && !opaqueStyle.needsLightBacking,
+              "analyzeVisualStyle classifies full-bleed opaque icons properly")
+
+        let darkLogo = NSImage(size: NSSize(width: 64, height: 64))
+        darkLogo.lockFocus()
+        // GitHub-like dark slate (#24292F) has non-trivial HSB saturation yet low luminance.
+        NSColor(srgbRed: 0.14, green: 0.16, blue: 0.185, alpha: 1).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 16, y: 16, width: 32, height: 32)).fill()
+        darkLogo.unlockFocus()
+        let darkStyle = FaviconService.analyzeVisualStyle(of: darkLogo)
+        check(!darkStyle.isFullBleedOpaque && darkStyle.needsLightBacking,
+              "analyzeVisualStyle detects dark slate transparent logos needing light backing")
+
+        let orangeLogo = NSImage(size: NSSize(width: 64, height: 64))
+        orangeLogo.lockFocus()
+        NSColor(srgbRed: 0.96, green: 0.56, blue: 0.10, alpha: 1).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 16, y: 16, width: 32, height: 32)).fill()
+        orangeLogo.unlockFocus()
+        let orangeStyle = FaviconService.analyzeVisualStyle(of: orangeLogo)
+        check(!orangeStyle.isFullBleedOpaque && !orangeStyle.needsLightBacking,
+              "analyzeVisualStyle keeps colorful transparent logos on frosted tiles without harsh white backing")
     }
 
     private static func makePixelPNG(width: Int, height: Int) -> Data {

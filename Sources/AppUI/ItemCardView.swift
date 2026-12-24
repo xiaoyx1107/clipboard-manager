@@ -2,7 +2,7 @@ import AppStorage
 import QuartzCore
 import SwiftUI
 
-/// A square history card with a source header, content preview and size hint.
+/// A square history card with a theme-styled source header, content preview, and footer metadata.
 struct ItemCardView: View {
     let item: ClipItemDTO
     /// Read only by the ring and the multi-select mark below: moving the
@@ -12,19 +12,27 @@ struct ItemCardView: View {
     @ObservedObject var thumbnail: MediaSlot
     @ObservedObject var fileIcon: MediaSlot
     @ObservedObject var sourceIcon: MediaSlot
+    @ObservedObject var favicon: MediaSlot
     /// Side length; cards are square.
     let side: CGFloat
     let previewFontSize: CGFloat
     var shortcutIndex: Int? = nil
+    var theme: PanelThemeStyle = .paste
+    var showFavicon: Bool = true
     var increaseContrast: Bool = false
+    var reduceTransparency: Bool = false
 
-    static let cornerRadius: CGFloat = 14
-    static let headerHeight: CGFloat = 48
-    static let padding: CGFloat = 12
+    static let cornerRadius: CGFloat = 15
+    static let headerHeight: CGFloat = 52
+    static let padding: CGFloat = 13
+
+    private var cardRadius: CGFloat { theme.cardCornerRadius }
+    private var resolvedHeaderHeight: CGFloat { theme.headerHeight }
 
     var body: some View {
+        let shadow = theme.cardShadowStyle
         ZStack(alignment: .topTrailing) {
-            CardBackdrop()
+            CardBackdrop(theme: theme, reduceTransparency: reduceTransparency)
 
             VStack(alignment: .leading, spacing: 0) {
                 header
@@ -34,48 +42,53 @@ struct ItemCardView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .clipped()
                     Spacer(minLength: 4)
-                    HStack(spacing: 6) {
-                        Text(footerDetail)
-                            .font(.system(size: 11))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if let shortcutIndex, (1...9).contains(shortcutIndex) {
-                            Text("⌘\(shortcutIndex)")
-                                .font(.system(size: 11, weight: .medium, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(
-                                    Color.primary.opacity(increaseContrast ? 0.14 : 0.07),
-                                    in: Capsule()
-                                )
-                        }
-                    }
-                    .padding(.bottom, 7)
+                    footer
                 }
                 .padding(.horizontal, Self.padding)
-                .padding(.top, 10)
+                .padding(.top, bodyTopPadding)
+            }
+
+            if showsFloatingIcon {
+                floatingIconOverlay
             }
         }
         .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+            RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
                 .strokeBorder(
-                    Color.primary.opacity(increaseContrast ? 0.28 : 0.11),
+                    theme.cardBorderColor(increaseContrast: increaseContrast),
                     lineWidth: increaseContrast ? 1.0 : 0.5
                 )
         )
-        .shadow(color: .black.opacity(0.16), radius: 3, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        .shadow(color: shadow.color, radius: shadow.radius, x: 0, y: shadow.y)
+        .contentShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(accessibilityValue)
         .accessibilityHint("双击或按回车粘贴，按空格预览")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var bodyTopPadding: CGFloat {
+        switch theme.headerStyle {
+        case .pasteFloating, .midnightGradient:
+            // Clears the floating icon's 5-6 pt overhang below the header seam cleanly.
+            return 13
+        case .frostedTint, .editorialBand:
+            return 10
+        case .minimalAccentBar:
+            return 9
+        }
+    }
+
+    private var showsFloatingIcon: Bool {
+        switch theme.headerStyle {
+        case .pasteFloating, .midnightGradient:
+            return sourceIcon.image != nil
+        case .frostedTint, .minimalAccentBar, .editorialBand:
+            return false
+        }
     }
 
     // MARK: - Accessibility
@@ -104,57 +117,357 @@ struct ItemCardView: View {
         return tags.joined(separator: "，")
     }
 
-    // MARK: - Header / footer
+    // MARK: - Header
 
-    private var headerColor: Color {
-        CardSourcePalette.swiftUIColor(forHue: sourceIcon.sourceHue, increaseContrast: increaseContrast)
+    private var headerBaseNSColor: NSColor {
+        let hue = CardSourcePalette.resolvedHue(
+            sourceHue: sourceIcon.sourceHue,
+            bundleID: item.sourceBundleID,
+            contentType: item.type
+        )
+        return theme.headerNSColor(forHue: hue, increaseContrast: increaseContrast)
     }
 
+    private var headerBaseColor: Color {
+        Color(nsColor: headerBaseNSColor)
+    }
+
+    @ViewBuilder
     private var header: some View {
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 1) {
+        switch theme.headerStyle {
+        case .pasteFloating:
+            pasteHeader
+        case .frostedTint:
+            liquidGlassHeader
+        case .minimalAccentBar:
+            minimalHeader
+        case .editorialBand:
+            editorialHeader
+        case .midnightGradient:
+            midnightHeader
+        }
+    }
+
+    /// Signature Paste-style vibrant colored band with subtle vertical sheen and adaptive ink.
+    private var pasteHeader: some View {
+        let base = headerBaseNSColor
+        let ink = PanelThemeStyle.headerInk(on: base)
+        let topColor = Color(nsColor: base.lightened(by: 0.06))
+        let bottomColor = Color(nsColor: base.darkened(by: 0.04))
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 5) {
                     Text(item.type.displayName)
                         .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: ink.primary))
                         .lineLimit(1)
                     if isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: ink.primary))
                             .help("已收藏")
                             .accessibilityHidden(true)
                     }
                     MultiSelectMark(selection: selection, id: item.id)
+                        .foregroundStyle(Color(nsColor: ink.primary))
                 }
                 Text(Self.relativeDate(item.lastUsedAt))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(Color(nsColor: ink.secondary))
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
-            if let icon = sourceIcon.image {
-                Image(nsImage: icon)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 34, height: 34)
-                    .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
-                    .padding(.trailing, 8)
-                    .help(item.sourceAppName ?? "")
-                    .accessibilityHidden(true)
+            if sourceIcon.image != nil {
+                // Space reserved for the floating icon overlay straddling the seam.
+                Color.clear.frame(width: 44, height: 1)
             } else if let appName = item.sourceAppName, !appName.isEmpty {
-                Text(appName)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .lineLimit(1)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.black.opacity(0.20), in: Capsule())
-                    .padding(.trailing, 8)
+                appNamePill(appName, darkInk: ink.isDarkInk)
             }
         }
-        .frame(height: Self.headerHeight)
+        .frame(height: resolvedHeaderHeight)
         .padding(.leading, Self.padding)
-        .foregroundStyle(.white)
-        .background(headerColor)
+        .padding(.trailing, 10)
+        .background(
+            LinearGradient(colors: [topColor, bottomColor], startPoint: .top, endPoint: .bottom)
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.black.opacity(0.08))
+                .frame(height: 0.5)
+        }
+    }
+
+    /// Floating macOS app icon straddling the bottom edge of the header into the top-right padding zone.
+    @ViewBuilder
+    private var floatingIconOverlay: some View {
+        if let icon = sourceIcon.image {
+            let iconSize: CGFloat = theme == .paste ? 40 : 38
+            let topOffset: CGFloat = resolvedHeaderHeight - iconSize + (theme == .paste ? 6 : 5)
+            Image(nsImage: icon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSize, height: iconSize)
+                .shadow(color: .black.opacity(theme == .midnight ? 0.36 : 0.22), radius: 4, x: 0, y: 2)
+                .padding(.top, topOffset)
+                .padding(.trailing, 10)
+                .help(item.sourceAppName ?? "")
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// Airy translucent tinted header for Liquid Glass theme.
+    private var liquidGlassHeader: some View {
+        let tintFill = Color(nsColor: .clipDynamic(
+            light: headerBaseNSColor.withAlphaComponent(increaseContrast ? 0.22 : 0.13),
+            dark: headerBaseNSColor.withAlphaComponent(increaseContrast ? 0.36 : 0.24)
+        ))
+        let tintFade = Color(nsColor: .clipDynamic(
+            light: headerBaseNSColor.withAlphaComponent(increaseContrast ? 0.11 : 0.05),
+            dark: headerBaseNSColor.withAlphaComponent(increaseContrast ? 0.20 : 0.11)
+        ))
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(headerBaseColor)
+                        .frame(width: 7, height: 7)
+                    Text(item.type.displayName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.primaryTextColor)
+                        .lineLimit(1)
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(headerBaseColor)
+                            .help("已收藏")
+                            .accessibilityHidden(true)
+                    }
+                    MultiSelectMark(selection: selection, id: item.id)
+                        .foregroundStyle(theme.selectionAccentColor)
+                }
+                Text(Self.relativeDate(item.lastUsedAt))
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.secondaryTextColor)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            inlineSourceBadge(iconSize: 30, onSolidHeader: false)
+        }
+        .frame(height: resolvedHeaderHeight)
+        .padding(.horizontal, Self.padding)
+        .background(
+            LinearGradient(colors: [tintFill, tintFade], startPoint: .top, endPoint: .bottom)
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(theme.dividerColor)
+                .frame(height: 0.5)
+        }
+    }
+
+    /// Clean Swiss minimalist header: slim 3.5 pt top accent stripe + unified canvas header.
+    private var minimalHeader: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(headerBaseColor)
+                .frame(height: 3.5)
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(item.type.displayName)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.primaryTextColor)
+                            .lineLimit(1)
+                        if isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(headerBaseColor)
+                                .help("已收藏")
+                                .accessibilityHidden(true)
+                        }
+                        MultiSelectMark(selection: selection, id: item.id)
+                            .foregroundStyle(theme.selectionAccentColor)
+                    }
+                    Text(Self.relativeDate(item.lastUsedAt))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.secondaryTextColor)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                inlineSourceBadge(iconSize: 26, onSolidHeader: false)
+            }
+            .frame(height: resolvedHeaderHeight - 3.5)
+            .padding(.horizontal, Self.padding)
+
+            Rectangle()
+                .fill(theme.dividerColor)
+                .frame(height: 0.5)
+                .padding(.horizontal, Self.padding)
+        }
+    }
+
+    /// Warm stationery header band for the Paper theme.
+    private var editorialHeader: some View {
+        let base = headerBaseNSColor
+        let ink = PanelThemeStyle.headerInk(on: base)
+        let topColor = Color(nsColor: base.lightened(by: 0.04))
+        let bottomColor = Color(nsColor: base.darkened(by: 0.04))
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 5) {
+                    Text(item.type.displayName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: ink.primary))
+                        .lineLimit(1)
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: ink.primary))
+                            .help("已收藏")
+                            .accessibilityHidden(true)
+                    }
+                    MultiSelectMark(selection: selection, id: item.id)
+                        .foregroundStyle(Color(nsColor: ink.primary))
+                }
+                Text(Self.relativeDate(item.lastUsedAt))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(nsColor: ink.secondary))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            inlineSourceBadge(iconSize: 32, onSolidHeader: true, darkInk: ink.isDarkInk)
+        }
+        .frame(height: resolvedHeaderHeight)
+        .padding(.leading, Self.padding)
+        .padding(.trailing, 10)
+        .background(
+            LinearGradient(colors: [topColor, bottomColor], startPoint: .top, endPoint: .bottom)
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.black.opacity(0.08))
+                .frame(height: 0.5)
+        }
+    }
+
+    /// Rich jewel gradient header with a subtle luminous edge line for the Midnight theme.
+    private var midnightHeader: some View {
+        let base = headerBaseNSColor
+        let ink = PanelThemeStyle.headerInk(on: base)
+        let topColor = Color(nsColor: base.lightened(by: 0.05))
+        let bottomColor = Color(nsColor: base.darkened(by: 0.16))
+        let rimColor = Color(nsColor: base.lightened(by: 0.34)).opacity(0.70)
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 5) {
+                    Text(item.type.displayName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: ink.primary))
+                        .lineLimit(1)
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: ink.primary))
+                            .help("已收藏")
+                            .accessibilityHidden(true)
+                    }
+                    MultiSelectMark(selection: selection, id: item.id)
+                        .foregroundStyle(Color(nsColor: ink.primary))
+                }
+                Text(Self.relativeDate(item.lastUsedAt))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(nsColor: ink.secondary))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if sourceIcon.image != nil {
+                Color.clear.frame(width: 42, height: 1)
+            } else if let appName = item.sourceAppName, !appName.isEmpty {
+                appNamePill(appName, darkInk: ink.isDarkInk)
+            }
+        }
+        .frame(height: resolvedHeaderHeight)
+        .padding(.leading, Self.padding)
+        .padding(.trailing, 10)
+        .background(
+            LinearGradient(colors: [topColor, bottomColor], startPoint: .top, endPoint: .bottom)
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(rimColor)
+                .frame(height: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func inlineSourceBadge(iconSize: CGFloat, onSolidHeader: Bool, darkInk: Bool = false) -> some View {
+        if let icon = sourceIcon.image {
+            Image(nsImage: icon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSize, height: iconSize)
+                .shadow(color: .black.opacity(onSolidHeader ? 0.18 : 0.10), radius: 2, y: 1)
+                .help(item.sourceAppName ?? "")
+                .accessibilityHidden(true)
+        } else if let appName = item.sourceAppName, !appName.isEmpty {
+            if onSolidHeader {
+                appNamePill(appName, darkInk: darkInk)
+            } else {
+                Text(appName)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(theme.secondaryTextColor)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(theme.shortcutBadgeFill(increaseContrast: increaseContrast), in: Capsule())
+            }
+        }
+    }
+
+    private func appNamePill(_ appName: String, darkInk: Bool) -> some View {
+        Text(appName)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(darkInk ? Color.black.opacity(0.82) : Color.white.opacity(0.92))
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                (darkInk ? Color.black.opacity(0.11) : Color.black.opacity(0.22)),
+                in: Capsule()
+            )
+    }
+
+    // MARK: - Footer
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            Text(footerDetail)
+                .font(.system(size: 11, design: theme == .midnight ? .monospaced : .default))
+                .monospacedDigit()
+                .foregroundStyle(theme.secondaryTextColor)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if let shortcutIndex, (1...9).contains(shortcutIndex) {
+                Text("⌘\(shortcutIndex)")
+                    .font(.system(size: 10.5, weight: .medium, design: theme == .midnight ? .monospaced : .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.secondaryTextColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        theme.shortcutBadgeFill(increaseContrast: increaseContrast),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            theme.cardBorderColor(increaseContrast: increaseContrast),
+                            lineWidth: 0.5
+                        )
+                    )
+            }
+        }
+        .padding(.bottom, 8)
     }
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
@@ -196,13 +509,7 @@ struct ItemCardView: View {
             return "\(item.previewText.count) 个字符"
         case .link:
             let raw = item.plainText ?? item.previewText
-            if let url = URL(string: raw) {
-                let path = url.path
-                if !path.isEmpty && path != "/" {
-                    return "\(url.scheme?.uppercased() ?? "URL") · \(raw.count) 字符"
-                }
-            }
-            return "\(raw.count) 个字符"
+            return FaviconService.displayHost(for: raw)
         case .image:
             let dims = item.previewText.hasPrefix("图片 ")
                 ? String(item.previewText.dropFirst(3))
@@ -239,14 +546,14 @@ struct ItemCardView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(increaseContrast ? 0.24 : 0.10), lineWidth: 0.5)
+                            .strokeBorder(theme.cardBorderColor(increaseContrast: increaseContrast), lineWidth: 0.5)
                     )
-                    .frame(maxWidth: min(side * 0.82, image.size.width), maxHeight: min(side * 0.62, image.size.height))
+                    .frame(maxWidth: min(side * 0.82, image.size.width), maxHeight: min(side * 0.60, image.size.height))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Image(systemName: "photo")
                     .font(.system(size: 32))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryTextColor)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         case .color:
@@ -275,33 +582,150 @@ struct ItemCardView: View {
     /// Text is cut to the lines that can show. Without the limit a long clip
     /// would be laid out in full, line after line, only to be clipped, which
     /// is most of the cost of bringing a row of cards on screen.
+    @ViewBuilder
     private var textPreview: some View {
         let isCode = Self.looksLikeCode(item.previewText)
-        let size = isCode ? max(11, previewFontSize - 1) : previewFontSize
-        let lines = max(1, Int((side - Self.headerHeight - 34) / (size * 1.32)))
-        return Text(item.previewText)
-            .font(.system(size: size, design: isCode ? .monospaced : .default))
-            .lineLimit(lines)
-            .multilineTextAlignment(.leading)
-            .foregroundStyle(.primary)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let size = isCode ? max(11, previewFontSize - 1.5) : previewFontSize
+        let availableHeight = max(24, side - resolvedHeaderHeight - bodyTopPadding - 32)
+        let lines = max(1, Int(availableHeight / (size * 1.42)))
+        if isCode {
+            Text(item.previewText)
+                .font(.system(size: size, design: .monospaced))
+                .lineSpacing(2)
+                .lineLimit(max(1, lines - 1))
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(theme.primaryTextColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+                .background(
+                    theme.codeBlockFill,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+        } else {
+            Text(item.previewText)
+                .font(.system(size: size))
+                .lineSpacing(2.5)
+                .lineLimit(lines)
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(theme.primaryTextColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
+    /// Paste-style centered link preview: prominent hero website icon + clean title + scannable path.
     private var linkPreview: some View {
-        let url = item.plainText ?? item.previewText
-        let host = URL(string: url)?.host ?? url
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(host)
-                .font(.system(size: previewFontSize, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-            Text(url)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(5)
-                .truncationMode(.middle)
+        let raw = item.plainText ?? item.previewText
+        let title = FaviconService.displayTitle(for: raw)
+        let host = FaviconService.displayHost(for: raw)
+        let path = FaviconService.displayPath(for: raw)
+        let subtitle: String? = {
+            if let path { return path }
+            if title.lowercased() != host.lowercased() { return host }
+            return nil
+        }()
+        let compact = side < 195
+        return VStack(spacing: compact ? 7 : 10) {
+            linkHeroIcon(compact: compact)
+
+            VStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: min(15, max(12.5, previewFontSize)), weight: .semibold))
+                    .foregroundStyle(theme.primaryTextColor)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(subtitle == nil ? 2 : 1)
+                    .truncationMode(.middle)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .lineSpacing(1.5)
+                        .foregroundStyle(theme.secondaryTextColor)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 2)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    /// Adaptive Paste-style hero icon squircle:
+    /// - Full-bleed opaque icons render edge-to-edge like native macOS app icons.
+    /// - Transparent colorful logos sit on a sleek frosted tile (never a harsh white sticker on dark cards).
+    /// - Transparent dark monochrome logos automatically receive a crisp light pearl tile in dark mode.
+    @ViewBuilder
+    private func linkHeroIcon(compact: Bool) -> some View {
+        let tileSide: CGFloat = compact ? 42 : 52
+        let tileRadius: CGFloat = compact ? 10.5 : 13
+        let shape = RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
+
+        if showFavicon, let icon = favicon.image {
+            let style = favicon.faviconStyle
+            if style.isFullBleedOpaque && !style.isSmallSource {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: tileSide, height: tileSide)
+                    .clipShape(shape)
+                    .overlay(
+                        shape.strokeBorder(
+                            theme.cardBorderColor(increaseContrast: increaseContrast),
+                            lineWidth: 0.5
+                        )
+                    )
+                    .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 2.5)
+                    .accessibilityHidden(true)
+            } else {
+                let innerSide: CGFloat = style.isSmallSource
+                    ? (compact ? 22 : 26)
+                    : (compact ? 28 : 34)
+                let tileFill: Color = style.needsLightBacking
+                    ? Color(nsColor: .clipDynamic(
+                        light: NSColor.black.withAlphaComponent(0.045),
+                        dark: NSColor(srgbRed: 0.94, green: 0.95, blue: 0.97, alpha: 0.94)
+                    ))
+                    : Color(nsColor: .clipDynamic(
+                        light: NSColor.black.withAlphaComponent(0.045),
+                        dark: NSColor.white.withAlphaComponent(0.085)
+                    ))
+                let tileStroke: Color = style.needsLightBacking
+                    ? Color(nsColor: .clipDynamic(
+                        light: NSColor.black.withAlphaComponent(0.08),
+                        dark: NSColor.white.withAlphaComponent(0.28)
+                    ))
+                    : Color(nsColor: .clipDynamic(
+                        light: NSColor.black.withAlphaComponent(0.07),
+                        dark: NSColor.white.withAlphaComponent(0.13)
+                    ))
+
+                ZStack {
+                    shape.fill(tileFill)
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: innerSide, height: innerSide)
+                }
+                .frame(width: tileSide, height: tileSide)
+                .overlay(shape.strokeBorder(tileStroke, lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 5, x: 0, y: 2)
+                .accessibilityHidden(true)
+            }
+        } else {
+            ZStack {
+                shape.fill(headerBaseColor.opacity(0.14))
+                Image(systemName: "globe")
+                    .font(.system(size: compact ? 18 : 22, weight: .medium))
+                    .foregroundStyle(headerBaseColor)
+            }
+            .frame(width: tileSide, height: tileSide)
+            .overlay(
+                shape.strokeBorder(headerBaseColor.opacity(0.24), lineWidth: 0.5)
+            )
+            .accessibilityHidden(true)
+        }
     }
 
     private var filePreview: some View {
@@ -313,21 +737,21 @@ struct ItemCardView: View {
                 Image(nsImage: icon)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 52, height: 52)
+                    .frame(width: 50, height: 50)
             } else {
                 Image(systemName: paths.count > 1 ? "doc.on.doc" : "doc")
-                    .font(.system(size: 36))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 34))
+                    .foregroundStyle(theme.secondaryTextColor)
             }
             VStack(spacing: 3) {
                 Text(item.previewText)
                     .font(.system(size: previewFontSize, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(theme.primaryTextColor)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                 Text(paths.count > 1 ? "及其他 \(paths.count - 1) 个项目" : parentPath)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryTextColor)
                     .lineLimit(1)
                     .truncationMode(.head)
             }
@@ -345,19 +769,19 @@ struct ItemCardView: View {
                 }
                 Color(hex: hex) ?? .gray
             }
-            .frame(minHeight: 48, maxHeight: 88)
+            .frame(minHeight: 50, maxHeight: 84)
             .frame(maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        Color.primary.opacity(increaseContrast ? 0.28 : 0.14),
+                        theme.cardBorderColor(increaseContrast: increaseContrast),
                         lineWidth: increaseContrast ? 1.0 : 0.5
                     )
             )
             Text(hex)
-                .font(.system(size: previewFontSize, design: .monospaced).weight(.medium))
-                .foregroundStyle(.primary)
+                .font(.system(size: previewFontSize, design: .monospaced).weight(.semibold))
+                .foregroundStyle(theme.primaryTextColor)
         }
     }
 
@@ -435,11 +859,23 @@ struct MultiSelectMark: View {
 
 /// Keep hover feedback local so moving the pointer never refreshes the strip.
 private struct CardBackdrop: NSViewRepresentable {
-    func makeNSView(context: Context) -> CardBackdropView { CardBackdropView() }
-    func updateNSView(_ view: CardBackdropView, context: Context) {}
+    var theme: PanelThemeStyle
+    var reduceTransparency: Bool
+
+    func makeNSView(context: Context) -> CardBackdropView {
+        let view = CardBackdropView()
+        view.configure(theme: theme, reduceTransparency: reduceTransparency)
+        return view
+    }
+
+    func updateNSView(_ view: CardBackdropView, context: Context) {
+        view.configure(theme: theme, reduceTransparency: reduceTransparency)
+    }
 
     final class CardBackdropView: NSView {
-        private var isHovering = false { didSet { update() } }
+        private var theme: PanelThemeStyle = .paste
+        private var reduceTransparency = false
+        private var isHovering = false { didSet { if oldValue != isHovering { update() } } }
         private var tracking: NSTrackingArea?
 
         init() {
@@ -451,6 +887,13 @@ private struct CardBackdrop: NSViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func configure(theme: PanelThemeStyle, reduceTransparency: Bool) {
+            guard self.theme != theme || self.reduceTransparency != reduceTransparency else { return }
+            self.theme = theme
+            self.reduceTransparency = reduceTransparency
+            update()
+        }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -472,16 +915,15 @@ private struct CardBackdrop: NSViewRepresentable {
         }
 
         private func update() {
-            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            let body: NSColor = dark
-                ? NSColor(srgbRed: 0.15, green: 0.155, blue: 0.17, alpha: 1)
-                : .white
-            let highlight: NSColor = dark ? .white : .black
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            layer?.backgroundColor = isHovering
-                ? body.blended(withFraction: dark ? 0.07 : 0.04, of: highlight)?.cgColor
-                : body.cgColor
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                let color = isHovering
+                    ? theme.cardHoverFillNSColor(dark: dark, reduceTransparency: reduceTransparency)
+                    : theme.cardFillNSColor(dark: dark, reduceTransparency: reduceTransparency)
+                layer?.backgroundColor = color.cgColor
+            }
             CATransaction.commit()
         }
     }

@@ -603,8 +603,11 @@ private final class PanelSurfaceView: NSView {
     private func updateSurface() {
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let theme = appearanceConfig.theme
+        let radius = theme.panelCornerRadius
 
         materialContainer.isHidden = reduceTransparency
+        fallbackEffect.material = theme.visualEffectMaterial
         let resolvedTint = appearanceConfig.effectiveTint(
             reduceTransparency: reduceTransparency,
             increaseContrast: increaseContrast
@@ -612,19 +615,20 @@ private final class PanelSurfaceView: NSView {
 
         #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
+            glass.cornerRadius = radius
             glass.tintColor = appearanceConfig.color?.withAlphaComponent(0.18)
         }
         #endif
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        layer?.cornerRadius = radius
+        tint.layer?.cornerRadius = radius
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             tint.layer?.backgroundColor = resolvedTint.cgColor
-            tint.layer?.borderWidth = increaseContrast ? 1.0 : 0.5
-            let borderColor: NSColor = dark
-                ? NSColor.white.withAlphaComponent(increaseContrast ? 0.36 : 0.16)
-                : NSColor.black.withAlphaComponent(increaseContrast ? 0.28 : 0.12)
+            tint.layer?.borderWidth = increaseContrast ? 1.0 : 0.75
+            let borderColor = theme.panelBorderColor(dark: dark, increaseContrast: increaseContrast)
             tint.layer?.borderColor = borderColor.cgColor
         }
         CATransaction.commit()
