@@ -33,14 +33,12 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     private var actionLeadingButton: NSButton?
     private var actionMiddleButton: NSButton?
     private var actionPrimaryButton: NSButton?
-    private var expandButton: NSButton?
-    private let lightbox = ImageLightboxController()
 
     public private(set) var item: ClipItemDTO?
     public private(set) var mode: Mode = .preview
-    public private(set) var isExpanded = false
     private(set) var isActivatingPopover = false
     private var loadedText = ""
+    private var currentImageDisplaySize: NSSize = .zero
 
     private var selectionSubscription: AnyCancellable?
     private var itemsSubscription: AnyCancellable?
@@ -84,12 +82,15 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         panel?.isVisible == true
     }
 
+    package var isShowingImagePreview: Bool {
+        isVisible && item?.type == .image
+    }
+
     var isKeyOrActivating: Bool {
-        isActivatingPopover || panel?.isKeyWindow == true || lightbox.isVisible
+        isActivatingPopover || panel?.isKeyWindow == true
     }
 
     func containsScreenPoint(_ point: NSPoint) -> Bool {
-        if lightbox.containsScreenPoint(point) { return true }
         guard let panel, panel.isVisible else { return false }
         return NSMouseInRect(point, panel.frame, false)
     }
@@ -101,6 +102,10 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
 
     package var currentPanelSize: NSSize? {
         panel?.frame.size
+    }
+
+    package var displayedImageSize: NSSize? {
+        isShowingImagePreview ? currentImageDisplaySize : nil
     }
 
     package func renderSnapshot(appearance: NSAppearance.Name = .darkAqua) -> Data? {
@@ -195,7 +200,6 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     }
 
     public func close(restorePanelFocus: Bool = true, commitIfEditing: Bool = false) {
-        lightbox.close(notify: false)
         guard let panel, panel.isVisible else { return }
         if commitIfEditing, mode == .edit, currentText != loadedText,
            !currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -203,7 +207,8 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
                 viewModel.setStatus(.success, "已自动保存修改")
             }
         }
-        isExpanded = false
+        imageView?.clearImage()
+        currentImageDisplaySize = .zero
         panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
         if restorePanelFocus {
@@ -242,10 +247,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
                     return
                 }
                 if self.mode == .preview {
-                    self.item = nextItem
-                    self.populateContent(for: nextItem)
-                    self.applyModeConfiguration(placeCaretAtEnd: false)
-                    self.positionPopover(animated: false)
+                    self.present(item: nextItem, mode: .preview)
                 } else if self.item != nil {
                     // Automatically save unsaved edits when dismissing a nonmodal popover (`popovers.md`).
                     self.close(restorePanelFocus: true, commitIfEditing: true)
@@ -259,17 +261,13 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
                 guard let self, self.isVisible else { return }
                 if let refreshed = updatedItems.first(where: { $0.id == current.id }) {
                     if self.mode == .preview, refreshed != current {
-                        self.item = refreshed
-                        self.populateContent(for: refreshed)
-                        self.applyModeConfiguration(placeCaretAtEnd: false)
+                        self.present(item: refreshed, mode: .preview)
+                    } else {
+                        self.positionPopover(animated: false)
                     }
-                    self.positionPopover(animated: false)
                 } else if self.mode == .preview {
                     if let selected = self.viewModel.selectedItem {
-                        self.item = selected
-                        self.populateContent(for: selected)
-                        self.applyModeConfiguration(placeCaretAtEnd: false)
-                        self.positionPopover(animated: false)
+                        self.present(item: selected, mode: .preview)
                     } else {
                         self.close()
                     }
@@ -309,21 +307,26 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         headerBar.titleLabel.stringValue = headerTitle(for: item)
         applyThemeStyling()
 
-        imageView.image = nil
         swatchView.isHidden = true
 
         if let item, item.type == .image {
             scrollView.isHidden = true
             imageView.isHidden = false
-            if let data = viewModel.environment.store.payloadData(for: item) {
-                imageView.image = NSImage(data: data)
+            imageView.zoomEnabled = true
+            let image = viewModel.environment.store.payloadData(for: item).flatMap(NSImage.init(data:))
+                ?? viewModel.media.thumbnailSlot(for: item.id).image
+            if let image {
+                imageView.setImage(image, displaySize: .zero)
             } else {
-                imageView.image = viewModel.media.thumbnailSlot(for: item.id).image
+                imageView.clearImage()
             }
             loadedText = ""
             textView.string = ""
         } else {
             imageView.isHidden = true
+            imageView.zoomEnabled = false
+            imageView.clearImage()
+            currentImageDisplaySize = .zero
             scrollView.isHidden = false
             let fullText = resolveFullText(for: item)
             loadedText = fullText
@@ -349,17 +352,9 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         guard let textView, let headerBar,
               let leading = actionLeadingButton,
               let middle = actionMiddleButton,
-              let primary = actionPrimaryButton,
-              let expand = expandButton else { return }
+              let primary = actionPrimaryButton else { return }
 
         headerBar.titleLabel.stringValue = headerTitle(for: item)
-        let expandLabel = item?.type == .image ? "全屏查看" : (isExpanded ? "恢复卡片大小" : "展开视图")
-        expand.image = NSImage(
-            systemSymbolName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-            accessibilityDescription: expandLabel
-        )
-        expand.toolTip = expandLabel
-        expand.setAccessibilityLabel(expandLabel)
 
         switch mode {
         case .preview:
@@ -433,28 +428,60 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         layoutContent()
     }
 
-    private func desiredCardSize() -> NSSize {
+    /// Computes the anchored popover size and (for images) the exact 1:1 display size.
+    /// Matches Paste's anchored popover model (`show(relativeTo:of:preferredEdge: .maxY)`
+    /// + `ImageItemContentView.preferredSize`): images display at native pixel resolution
+    /// without upscaling and shrink proportionally only when exceeding available screen space.
+    private func desiredCardMetrics(
+        anchorRect: NSRect,
+        screen: NSScreen?,
+        visibleFrame: NSRect
+    ) -> (popoverSize: NSSize, imageDisplaySize: NSSize) {
         let baseSide = max(220, panelController?.layout.cardSide ?? HistoryView.cardSide)
-        if isExpanded {
-            return NSSize(width: 430, height: 330 + Self.arrowHeight)
-        }
-        if let item, item.type == .image, let image = imageView?.image, image.size.width > 0, image.size.height > 0 {
-            // Fit proportionally within a compact card box so screenshots never blow up huge.
-            let ratio = image.size.width / image.size.height
-            let minSide = baseSide + 16
-            let maxWidth: CGFloat = 300
-            let maxBodyHeight: CGFloat = 264
-            let width = min(maxWidth, max(minSide, (baseSide - 24) * ratio + 24))
-            let bodyHeight = min(maxBodyHeight, max(minSide, (width - 24) / max(ratio, 0.35) + Self.headerHeight + Self.footerHeight + 20))
-            return NSSize(width: width.rounded(), height: (bodyHeight + Self.arrowHeight).rounded())
+        if let item, item.type == .image, let image = imageView?.image {
+            let horizontalChrome: CGFloat = 24 // bodyRect inset (6) + image inset (6), both sides
+            let verticalChrome = Self.headerHeight + 6 + Self.footerHeight + 2 + 8
+
+            let backing = screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            let pixelsWide = image.representations.map(\.pixelsWide).max() ?? 0
+            let pixelsHigh = image.representations.map(\.pixelsHigh).max() ?? 0
+            var natural = pixelsWide > 0 && pixelsHigh > 0
+                ? NSSize(width: CGFloat(pixelsWide) / backing, height: CGFloat(pixelsHigh) / backing)
+                : image.size
+            if natural.width <= 0 || natural.height <= 0 {
+                natural = NSSize(width: baseSide, height: baseSide)
+            }
+
+            let availableAbove = max(240, visibleFrame.maxY - (anchorRect.maxY + 6) - 12)
+            let maxWindowWidth = max(240, visibleFrame.width - PanelController.margin * 2)
+            let maxContentWidth = max(
+                200,
+                min(maxWindowWidth - horizontalChrome, visibleFrame.width * 0.72)
+            )
+            let maxContentHeight = max(
+                140,
+                min(visibleFrame.height * 0.55, availableAbove - Self.arrowHeight) - verticalChrome
+            )
+            let scale = min(1, maxContentWidth / natural.width, maxContentHeight / natural.height)
+            let displaySize = NSSize(
+                width: max(1, (natural.width * scale).rounded()),
+                height: max(1, (natural.height * scale).rounded())
+            )
+
+            let width = min(maxWindowWidth, max(240, displaySize.width + horizontalChrome))
+            let bodyHeight = max(160, displaySize.height + verticalChrome)
+            return (
+                NSSize(width: width.rounded(), height: (bodyHeight + Self.arrowHeight).rounded()),
+                displaySize
+            )
         }
         // Same square card proportion as the underlying clipboard card (+8 pt halo on each side).
         let width = (baseSide + 16).rounded()
         let bodyHeight = (baseSide + 20).rounded()
-        return NSSize(width: width, height: bodyHeight + Self.arrowHeight)
+        return (NSSize(width: width, height: bodyHeight + Self.arrowHeight), .zero)
     }
 
-    private func popoverAnchor() -> (anchor: NSRect, screen: NSRect) {
+    private func popoverAnchor() -> (anchor: NSRect, screen: NSScreen?, visibleFrame: NSRect) {
         let baseSide = max(220, panelController?.layout.cardSide ?? HistoryView.cardSide)
         let anchorRect: NSRect
         if let item,
@@ -475,17 +502,25 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
             anchorRect = NSRect(x: screen.midX - baseSide / 2, y: screen.minY + 40, width: baseSide, height: baseSide)
         }
 
-        let screen = NSScreen.screens.first { $0.frame.intersects(anchorRect) }?.visibleFrame
+        let matchedScreen = NSScreen.screens.first { $0.frame.intersects(anchorRect) }
+            ?? panelController?.window.screen
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visibleFrame = matchedScreen?.visibleFrame
             ?? panelController?.currentScreenVisibleFrame
-            ?? NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        return (anchorRect, screen)
+        return (anchorRect, matchedScreen, visibleFrame)
     }
 
     func positionPopover(animated: Bool) {
         guard let panel, let bubbleView else { return }
-        let size = desiredCardSize()
-        let (anchorRect, screen) = popoverAnchor()
+        let (anchorRect, matchedScreen, screen) = popoverAnchor()
+        let (size, imageDisplaySize) = desiredCardMetrics(
+            anchorRect: anchorRect,
+            screen: matchedScreen,
+            visibleFrame: screen
+        )
+        currentImageDisplaySize = imageDisplaySize
 
         let rawX = (anchorRect.midX - size.width / 2).rounded()
         let clampedX = min(
@@ -575,6 +610,9 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         )
 
         imageView.frame = bodyRect.insetBy(dx: 6, dy: 4)
+        if !imageView.isHidden {
+            imageView.updateDisplaySize(currentImageDisplaySize)
+        }
         scrollView.frame = bodyRect
 
         // Synchronize NSTextView container width explicitly so text always wraps and renders immediately.
@@ -639,16 +677,8 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         }
         switch item.type {
         case .image:
-            let dims = item.previewText.hasPrefix("图片 ")
-                ? String(item.previewText.dropFirst(3))
-                : item.previewText
-            if let bytes = item.payloadByteSize {
-                let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-                footerLabel.stringValue = "\(dims) · \(sizeStr)"
-            } else {
-                footerLabel.stringValue = dims
-            }
-            hintLabel.stringValue = "双击全屏 · 空格 关闭"
+            footerLabel.stringValue = imageInfoString(for: item)
+            hintLabel.stringValue = "双击缩放 · 空格 关闭"
         case .color:
             let hex = loadedText.trimmingCharacters(in: .whitespacesAndNewlines)
             footerLabel.stringValue = "RGB " + (HexRGBA(hex: hex)?.rgbLabel ?? "—")
@@ -671,24 +701,30 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
 
     private var currentText: String { textView?.string ?? "" }
 
-    @objc private func toggleExpanded() {
-        if item?.type == .image {
-            openImageViewer()
-            return
+    private func imageInfoString(for item: ClipItemDTO) -> String {
+        let dims = item.previewText.hasPrefix("图片 ")
+            ? String(item.previewText.dropFirst(3))
+            : item.previewText
+        if let bytes = item.payloadByteSize {
+            let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            return "\(dims) · \(sizeStr)"
         }
-        isExpanded.toggle()
-        applyModeConfiguration(placeCaretAtEnd: false)
-        positionPopover(animated: true)
+        return dims
     }
 
-    /// Shows the current image centered on screen, dimming everything else.
-    private func openImageViewer() {
-        guard let item, item.type == .image else { return }
-        let image = viewModel.environment.store.payloadData(for: item).flatMap(NSImage.init(data:))
-            ?? imageView?.image
-        guard let image else { return }
-        lightbox.show(image: image, info: footerLabel?.stringValue ?? "", on: panel?.screen) { [weak self] in
-            self?.panelController?.restoreKeyFocus()
+    func zoomImage(by factor: CGFloat) {
+        imageView?.zoom(by: factor)
+    }
+
+    func resetImageZoom() {
+        imageView?.resetZoom(animated: true)
+    }
+
+    @objc private func copyCurrent() {
+        if viewModel.copySelected(plainText: false) {
+            viewModel.clearTransientNotice()
+            close(restorePanelFocus: false, commitIfEditing: false)
+            panelController?.hide()
         }
     }
 
@@ -708,13 +744,6 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     @objc private func openCurrentLink() {
         guard let item else { return }
         viewModel.openLink(item)
-    }
-
-    @objc private func copyCurrent() {
-        guard let item else { return }
-        viewModel.environment.pasteService.copy(item)
-        viewModel.setStatus(.success, "已复制到剪贴板")
-        close(restorePanelFocus: true, commitIfEditing: false)
     }
 
     @objc private func pasteCurrent() {
@@ -796,12 +825,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         let leading = PopoverHeaderView.makePillButton(title: "取消", target: self, action: #selector(cancelTapped))
         let middle = PopoverHeaderView.makePillButton(title: "编辑", target: self, action: #selector(switchToEdit))
         let primary = PopoverHeaderView.makePillButton(title: "粘贴", target: self, action: #selector(pasteCurrent), prominent: true)
-        let expand = PopoverHeaderView.makeIconButton(
-            symbolName: "arrow.up.left.and.arrow.down.right",
-            target: self,
-            action: #selector(toggleExpanded)
-        )
-        header.setControls([leading, middle, primary, expand])
+        header.setControls([leading, middle, primary])
         bubble.containerView.addSubview(header)
 
         let swatch = SwatchPreviewView()
@@ -839,7 +863,6 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         bubble.containerView.addSubview(scroll)
 
         let image = ZoomableImageView()
-        image.onDoubleClickWhileDisabled = { [weak self] in self?.openImageViewer() }
         image.isHidden = true
         bubble.containerView.addSubview(image)
 
@@ -868,7 +891,6 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         actionLeadingButton = leading
         actionMiddleButton = middle
         actionPrimaryButton = primary
-        expandButton = expand
     }
 }
 
@@ -1066,14 +1088,6 @@ private final class PopoverHeaderView: NSView {
         let button = PillButton(title: title, target: target, action: action)
         button.isProminent = prominent
         button.setAccessibilityLabel(title)
-        return button
-    }
-
-    static func makeIconButton(symbolName: String, target: AnyObject, action: Selector) -> NSButton {
-        let button = PillButton(title: "", target: target, action: action)
-        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "展开视图")
-        button.imagePosition = .imageOnly
-        button.setAccessibilityLabel("展开视图")
         return button
     }
 }

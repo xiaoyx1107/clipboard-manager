@@ -594,34 +594,29 @@ public struct SettingsView: View {
                         Button("去授权") { settings.requestAccessibilityPermission() }
                     }
                 }
-                Text("授权后，选择卡片可自动向目标应用注入 ⌘V，并在使用粘贴队列时自动推进下一项。未授权时自动降级为「仅复制」，可手动 ⌘V 粘贴。")
+                Text("授权后支持自动粘贴（⌘V）与粘贴队列；未授权时仅复制到剪贴板。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if !settings.isAccessibilityGranted {
-                    if let appURL = settings.draggableAppBundleURL {
-                        HStack(spacing: 14) {
-                            DraggableAppBundleView(
-                                appURL: appURL,
-                                onDragStarted: { settings.prepareAccessibilityDrag() },
-                                onDragEnded: { settings.beginAccessibilityGrantWatch() }
-                            )
-                            .frame(width: 176, height: 54)
+                if !settings.isAccessibilityGranted, let appURL = settings.draggableAppBundleURL {
+                    HStack(spacing: 14) {
+                        DraggableAppBundleView(
+                            appURL: appURL,
+                            onDragStarted: { settings.prepareAccessibilityDrag() },
+                            onDragEnded: { settings.beginAccessibilityGrantWatch() }
+                        )
+                        .frame(width: 176, height: 54)
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("拖拽即可添加，无需点「+」")
-                                    .font(.callout.weight(.medium))
-                                Text("点「去授权」打开系统设置后，直接把左侧图标拖进权限列表并打开开关。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 0)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("拖进系统设置即可添加")
+                                .font(.callout.weight(.medium))
+                            Text("点「去授权」后，将左侧图标拖入权限列表并打开开关。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.vertical, 2)
+                        Spacer(minLength: 0)
                     }
-                    Text("点击「去授权」会自动清除旧版本的失效记录并替换为当前版本。如果列表里仍显示旧条目且无法勾选，选中点「−」删除后再把上面的图标拖进去即可。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
                 }
             }
         }

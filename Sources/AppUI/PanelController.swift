@@ -278,9 +278,12 @@ public final class PanelController: NSObject, NSWindowDelegate {
                 // Local monitors are always delivered on the main thread.
                 let consumed = MainActor.assumeIsolated {
                     guard self.panel.isKeyWindow else { return false }
-                    return event.type == .scrollWheel
-                        ? self.layout.scrollMetrics.scrollWithGesture(event)
-                        : self.handleKey(event)
+                    if event.type == .scrollWheel {
+                        // Let scroll / ⌘-scroll over floating preview popovers reach their own scroll views.
+                        guard event.window === self.panel else { return false }
+                        return self.layout.scrollMetrics.scrollWithGesture(event)
+                    }
+                    return self.handleKey(event)
                 }
                 return consumed ? nil : event
             }
@@ -475,6 +478,12 @@ public final class PanelController: NSObject, NSWindowDelegate {
                 hide()
             }
             return true
+        case 24 where itemPopover?.isShowingImagePreview == true: // ⌘= zoom image preview in
+            itemPopover?.zoomImage(by: 1.5); return true
+        case 27 where itemPopover?.isShowingImagePreview == true: // ⌘- zoom image preview out
+            itemPopover?.zoomImage(by: 1 / 1.5); return true
+        case 29 where itemPopover?.isShowingImagePreview == true: // ⌘0 reset image preview zoom
+            itemPopover?.resetImageZoom(); return true
         case 32: vm.clearStack(); return true                      // ⌘U
         case 3: focusSearchField(); return true                    // ⌘F
         case 46 where shift: vm.toggleRecording(); return true     // ⇧⌘M (respects standard ⌘M Minimize)

@@ -36,7 +36,7 @@ final class DraggableAppChipNSView: NSView, NSDraggingSource {
 
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
-    private let subtitleLabel = NSTextField(labelWithString: "按住拖进系统设置")
+    private let subtitleLabel = NSTextField(labelWithString: "拖入系统设置")
     private var trackingArea: NSTrackingArea?
     private var mouseDownEvent: NSEvent?
     private var isHovered = false { didSet { updateChrome() } }

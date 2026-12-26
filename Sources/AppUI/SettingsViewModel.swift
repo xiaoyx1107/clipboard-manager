@@ -46,7 +46,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .appearance: return 620
         case .privacy: return 540
         case .collections: return 360
-        case .permissions: return 310
+        case .permissions: return 230
         case .updates: return 430
         }
     }

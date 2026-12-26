@@ -277,7 +277,14 @@ struct HistoryChecks {
               && HotkeyLabel.string(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey)) == "⌘P",
               "HotkeyLabel maps ANSI digits and letters accurately")
 
-        // 7. Anchored card popover: large image stays compact and never breaks subsequent text prefill.
+        // 7. Paste-style anchored card popover: images open directly above the selected card at
+        // native pixel size (never upscaled; scaled down only when exceeding available screen space),
+        // and switching to text preview restores the compact card-sized popover with full text.
+        let smallImg = try uiStore.recordItem(.init(
+            type: .image, plainText: nil, previewText: "图片 200 × 100",
+            payload: makePixelPNG(width: 200, height: 100),
+            payloadExtension: "png", uti: "public.png"
+        ))
         let hugeImg = try uiStore.recordItem(.init(
             type: .image, plainText: nil, previewText: "图片 2560 × 1440",
             payload: makePixelPNG(width: 2560, height: 1440),
@@ -290,15 +297,25 @@ struct HistoryChecks {
         ))
         vm.refresh()
         let popover = ItemEditorController(viewModel: vm)
+        popover.togglePreview(item: smallImg)
+        let smallImgSize = popover.displayedImageSize ?? .zero
+        check(popover.isVisible && popover.isShowingImagePreview && popover.mode == .preview
+              && smallImgSize.width <= 200 && smallImgSize.height <= 100 && smallImgSize.width >= 50,
+              "small 200x100 image opens in anchored popover at native size without upscaling (\(smallImgSize))")
+
         popover.togglePreview(item: hugeImg)
-        let imgSize = popover.currentPanelSize ?? .zero
-        check(popover.isVisible && popover.mode == .preview && imgSize.width <= 320 && imgSize.height <= 290,
-              "huge 2560x1440 image stays within compact card-sized popover (\(imgSize))")
+        let imgSize = popover.displayedImageSize ?? .zero
+        let panelSize = popover.currentPanelSize ?? .zero
+        let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        check(popover.isVisible && popover.isShowingImagePreview && popover.mode == .preview
+              && imgSize.width > 320 && panelSize.width <= visibleFrame.width && panelSize.height <= visibleFrame.height,
+              "huge 2560x1440 image opens in anchored popover scaled proportionally above card (\(imgSize), panel \(panelSize))")
 
         // Switch immediately from huge image to text preview, then enter in-place edit mode.
         popover.togglePreview(item: textItem)
         let textSize = popover.currentPanelSize ?? .zero
-        check(popover.mode == .preview && popover.displayedText == multiLineText
+        check(popover.isVisible && !popover.isShowingImagePreview && popover.mode == .preview
+              && popover.displayedText == multiLineText
               && textSize.width <= 270 && textSize.height <= 280,
               "text preview after huge image stays card-sized and prefills full original content")
         popover.enterEditMode()
