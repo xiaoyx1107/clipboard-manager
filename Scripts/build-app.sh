@@ -55,7 +55,9 @@ fi
 if [[ -n "${CLIPDECK_SIGNING_KEYCHAIN:-}" ]]; then
     sign_args+=(--keychain "$CLIPDECK_SIGNING_KEYCHAIN")
 fi
+echo "==> Signing $APP"
 codesign "${sign_args[@]}" "$APP"
+echo "==> Verifying $APP"
 codesign --verify --strict "$APP"
 
 echo "==> Done: $APP"

@@ -13,9 +13,18 @@ mkdir -p "$2"
 output="$(cd "$2" && pwd)"
 shift 2
 cd "$(dirname "$0")/.."
-work="$(mktemp -d "${TMPDIR:-/tmp}/clipdeck-release.XXXXXX")"
+tmp_root="${TMPDIR:-/tmp}"
+work="$(mktemp -d "${tmp_root%/}/clipdeck-release.XXXXXX")"
 keychain=""
+original_keychains=()
+original_default_keychain=""
 cleanup() {
+    if [[ ${#original_keychains[@]} -gt 0 ]]; then
+        security list-keychains -d user -s "${original_keychains[@]}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$original_default_keychain" ]]; then
+        security default-keychain -d user -s "$original_default_keychain" >/dev/null 2>&1 || true
+    fi
     if [[ -n "$keychain" ]]; then
         security delete-keychain "$keychain" >/dev/null 2>&1 || true
     fi
@@ -36,12 +45,30 @@ done
 # SHA-1 hash. Usage: import_identity <p12 path> <p12 password> <name pattern>
 import_identity() {
     keychain="$work/signing.keychain-db"
-    local password
+    local password line kc
     password="$(openssl rand -hex 24)"
+
+    while IFS= read -r line; do
+        kc="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+        [[ -n "$kc" ]] && original_keychains+=("$kc")
+    done < <(security list-keychains -d user)
+    original_default_keychain="$(security default-keychain -d user 2>/dev/null |
+        sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' || true)"
+
     security create-keychain -p "$password" "$keychain"
+    security set-keychain-settings "$keychain"
     security unlock-keychain -p "$password" "$keychain"
-    security import "$1" -k "$keychain" -P "$2" -T /usr/bin/codesign >/dev/null
-    security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+    security import "$1" -k "$keychain" -P "$2" -f pkcs12 -A -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+    # Register the temporary keychain in the user search list (and as default)
+    # so codesign on macOS 15+ can resolve the private key during signing.
+    if [[ ${#original_keychains[@]} -gt 0 ]]; then
+        security list-keychains -d user -s "$keychain" "${original_keychains[@]}"
+    else
+        security list-keychains -d user -s "$keychain"
+    fi
+    security default-keychain -d user -s "$keychain"
+
     # Self-signed certificates are untrusted, so list all identities instead of
     # valid ones only; codesign accepts them by hash.
     identity="$(security find-identity -p codesigning "$keychain" |
