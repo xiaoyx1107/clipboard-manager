@@ -37,6 +37,28 @@ public final class PasteService {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
+    /// Clears any stale Accessibility TCC record for this bundle ID when the running
+    /// build is not currently trusted, so macOS registers the running version directly
+    /// without requiring the user to manually delete the old entry with "−" first.
+    public func resetStaleAccessibilityEntryIfNeeded() async {
+        guard !AXIsProcessTrusted(),
+              let bundleID = Bundle.main.bundleIdentifier,
+              !bundleID.isEmpty else { return }
+        await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", "Accessibility", bundleID]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                // Best-effort cleanup; fall back to normal System Settings flow.
+            }
+        }.value
+    }
+
     /// The system prompt appears only once per app identity; opening the pane
     /// directly lets the user fix a stale (still-checked but invalid) entry.
     public func openAccessibilitySettings() {

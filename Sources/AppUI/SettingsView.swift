@@ -22,6 +22,7 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
         )
         window.title = initialTab.title
         window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
         window.toolbarStyle = .preference
         window.contentViewController = NSHostingController(rootView: SettingsView(settings: settings))
         super.init(window: window)
@@ -37,6 +38,13 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
 
         settings.onSelectedTabChanged = { [weak self] tab in
             self?.syncWindow(to: tab, animated: true)
+        }
+        settings.onAccessibilityFloatChanged = { [weak self] shouldFloat in
+            guard let window = self?.window else { return }
+            window.level = shouldFloat ? .floating : .normal
+            if shouldFloat {
+                window.orderFrontRegardless()
+            }
         }
     }
 
@@ -109,6 +117,7 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
         settings.stopInlineHotkeyRecording()
         settings.pinboardReorder.cancelDrag()
         settings.commitAllPendingRenames()
+        settings.endAccessibilityGrantSession()
     }
 }
 
@@ -589,9 +598,30 @@ public struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if !settings.isAccessibilityGranted {
-                    Text("如果系统设置里 ClipDeck 已经是打开状态却仍显示未授权，说明那条记录属于旧版本（更新或重新安装后会失效）：请在列表中选中 ClipDeck，点「−」删除，再点「+」重新添加 /Applications/ClipDeck.app 并打开开关。")
+                    if let appURL = settings.draggableAppBundleURL {
+                        HStack(spacing: 14) {
+                            DraggableAppBundleView(
+                                appURL: appURL,
+                                onDragStarted: { settings.prepareAccessibilityDrag() },
+                                onDragEnded: { settings.beginAccessibilityGrantWatch() }
+                            )
+                            .frame(width: 176, height: 54)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("拖拽即可添加，无需点「+」")
+                                    .font(.callout.weight(.medium))
+                                Text("点「去授权」打开系统设置后，直接把左侧图标拖进权限列表并打开开关。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    Text("点击「去授权」会自动清除旧版本的失效记录并替换为当前版本。如果列表里仍显示旧条目且无法勾选，选中点「−」删除后再把上面的图标拖进去即可。")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.secondary)
                 }
             }
         }

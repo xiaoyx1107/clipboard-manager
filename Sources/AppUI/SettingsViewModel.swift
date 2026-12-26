@@ -46,7 +46,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .appearance: return 620
         case .privacy: return 540
         case .collections: return 360
-        case .permissions: return 190
+        case .permissions: return 310
         case .updates: return 430
         }
     }
@@ -72,6 +72,9 @@ public final class SettingsViewModel: ObservableObject {
             if oldValue != selectedTab {
                 stopInlineHotkeyRecording()
                 commitAllPendingRenames()
+                if selectedTab != .permissions {
+                    setAccessibilityFloating(false)
+                }
                 onSelectedTabChanged?(selectedTab)
             }
         }
@@ -147,11 +150,17 @@ public final class SettingsViewModel: ObservableObject {
     public var onSelectedTabChanged: ((SettingsTab) -> Void)?
     /// Clears in-memory favicon slots when the user clears the favicon disk cache.
     public var onFaviconCacheCleared: (() -> Void)?
+    /// Temporarily keeps the Settings window floating above System Settings while
+    /// the user drags ClipDeck.app into the Accessibility / Device Control list.
+    public var onAccessibilityFloatChanged: ((Bool) -> Void)?
 
     private nonisolated(unsafe) var inlineHotkeyMonitor: Any?
     private var pinboardsSubscription: AnyCancellable?
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
     private nonisolated(unsafe) var accessibilityPollTimer: Timer?
+    private var isFloatingForAccessibilityGrant = false
+    private var didResetStaleAccessibility = false
+    private var accessibilityResetTask: Task<Void, Never>?
 
     public init(environment: AppEnvironment) {
         self.environment = environment
@@ -205,6 +214,23 @@ public final class SettingsViewModel: ObservableObject {
         onFaviconCacheCleared?()
     }
 
+    /// Resolves the running `.app` bundle (or `/Applications/ClipDeck.app` for dev binaries)
+    /// so the user can drag it directly into System Settings' Accessibility list.
+    public var draggableAppBundleURL: URL? {
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension.lowercased() == "app" {
+            return bundleURL
+        }
+        let installed = URL(fileURLWithPath: "/Applications/ClipDeck.app")
+        return FileManager.default.fileExists(atPath: installed.path) ? installed : nil
+    }
+
+    private func setAccessibilityFloating(_ floating: Bool) {
+        guard isFloatingForAccessibilityGrant != floating else { return }
+        isFloatingForAccessibilityGrant = floating
+        onAccessibilityFloatChanged?(floating)
+    }
+
     public func refreshAccessibilityStatus() {
         let granted = environment.pasteService.isAccessibilityGranted
         if granted != isAccessibilityGranted {
@@ -213,14 +239,57 @@ public final class SettingsViewModel: ObservableObject {
         if granted {
             accessibilityPollTimer?.invalidate()
             accessibilityPollTimer = nil
+            didResetStaleAccessibility = false
+            accessibilityResetTask?.cancel()
+            accessibilityResetTask = nil
+            setAccessibilityFloating(false)
         }
     }
 
     public func requestAccessibilityPermission() {
-        environment.pasteService.requestAccessibilityPermission()
-        environment.pasteService.openAccessibilitySettings()
+        refreshAccessibilityStatus()
+        guard !isAccessibilityGranted else { return }
+        setAccessibilityFloating(true)
+        startAccessibilityPolling()
+        accessibilityResetTask?.cancel()
+        accessibilityResetTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.accessibilityResetTask = nil }
+            await self.environment.pasteService.resetStaleAccessibilityEntryIfNeeded()
+            self.didResetStaleAccessibility = true
+            guard !Task.isCancelled, !self.isAccessibilityGranted else { return }
+            self.environment.pasteService.requestAccessibilityPermission()
+            self.environment.pasteService.openAccessibilitySettings()
+            self.refreshAccessibilityStatus()
+        }
+    }
+
+    /// Prepares TCC when the user starts dragging the app chip directly without
+    /// clicking "去授权" first, wiping any stale entry once before they drop.
+    public func prepareAccessibilityDrag() {
+        refreshAccessibilityStatus()
+        guard !isAccessibilityGranted else { return }
+        startAccessibilityPolling()
+        guard !didResetStaleAccessibility, accessibilityResetTask == nil else { return }
+        didResetStaleAccessibility = true
+        accessibilityResetTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.accessibilityResetTask = nil }
+            await self.environment.pasteService.resetStaleAccessibilityEntryIfNeeded()
+        }
+    }
+
+    /// Starts watching for grant completion after dragging the app chip.
+    public func beginAccessibilityGrantWatch() {
         refreshAccessibilityStatus()
         startAccessibilityPolling()
+    }
+
+    public func endAccessibilityGrantSession() {
+        didResetStaleAccessibility = false
+        accessibilityResetTask?.cancel()
+        accessibilityResetTask = nil
+        setAccessibilityFloating(false)
     }
 
     /// As an LSUIElement app we may not receive didBecomeActive after the user
@@ -234,6 +303,7 @@ public final class SettingsViewModel: ObservableObject {
                 guard let self, remaining > 0 else {
                     timer.invalidate()
                     self?.accessibilityPollTimer = nil
+                    self?.setAccessibilityFloating(false)
                     return
                 }
                 self.refreshAccessibilityStatus()
