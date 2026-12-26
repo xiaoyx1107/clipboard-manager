@@ -300,14 +300,16 @@ public final class HistoryViewModel: ObservableObject {
         return texts.joined(separator: "\n\n")
     }
 
-    public func copySelected(plainText: Bool) {
+    /// - Returns: true when the content was written to the pasteboard.
+    @discardableResult
+    public func copySelected(plainText: Bool) -> Bool {
         let targets = targets
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else { return false }
         let copied: Bool
         if targets.count == 1 {
             copied = pasteService.copy(targets[0], plainText: plainText)
         } else {
-            guard let text = mergedText(targets) else { return }
+            guard let text = mergedText(targets) else { return false }
             copied = pasteService.copyRawText(text)
         }
         if copied {
@@ -316,6 +318,7 @@ public final class HistoryViewModel: ObservableObject {
         } else {
             setStatus(.error, "无法读取或复制内容")
         }
+        return copied
     }
 
     // MARK: - Preview / edit / create / quick actions

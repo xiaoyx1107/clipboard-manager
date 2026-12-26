@@ -25,7 +25,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     private var headerBar: PopoverHeaderView?
     private var scrollView: NSScrollView?
     private var textView: EditorTextView?
-    private var imageView: NSImageView?
+    private var imageView: ZoomableImageView?
     private var swatchView: SwatchPreviewView?
     private var footerLabel: NSTextField?
     private var hintLabel: NSTextField?
@@ -34,6 +34,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     private var actionMiddleButton: NSButton?
     private var actionPrimaryButton: NSButton?
     private var expandButton: NSButton?
+    private let lightbox = ImageLightboxController()
 
     public private(set) var item: ClipItemDTO?
     public private(set) var mode: Mode = .preview
@@ -84,10 +85,11 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     }
 
     var isKeyOrActivating: Bool {
-        isActivatingPopover || panel?.isKeyWindow == true
+        isActivatingPopover || panel?.isKeyWindow == true || lightbox.isVisible
     }
 
     func containsScreenPoint(_ point: NSPoint) -> Bool {
+        if lightbox.containsScreenPoint(point) { return true }
         guard let panel, panel.isVisible else { return false }
         return NSMouseInRect(point, panel.frame, false)
     }
@@ -193,6 +195,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     }
 
     public func close(restorePanelFocus: Bool = true, commitIfEditing: Bool = false) {
+        lightbox.close(notify: false)
         guard let panel, panel.isVisible else { return }
         if commitIfEditing, mode == .edit, currentText != loadedText,
            !currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -350,7 +353,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
               let expand = expandButton else { return }
 
         headerBar.titleLabel.stringValue = headerTitle(for: item)
-        let expandLabel = isExpanded ? "恢复卡片大小" : "展开视图"
+        let expandLabel = item?.type == .image ? "全屏查看" : (isExpanded ? "恢复卡片大小" : "展开视图")
         expand.image = NSImage(
             systemSymbolName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
             accessibilityDescription: expandLabel
@@ -451,11 +454,8 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         return NSSize(width: width, height: bodyHeight + Self.arrowHeight)
     }
 
-    func positionPopover(animated: Bool) {
-        guard let panel, let bubbleView else { return }
-        let size = desiredCardSize()
+    private func popoverAnchor() -> (anchor: NSRect, screen: NSRect) {
         let baseSide = max(220, panelController?.layout.cardSide ?? HistoryView.cardSide)
-
         let anchorRect: NSRect
         if let item,
            let index = viewModel.items.firstIndex(where: { $0.id == item.id }),
@@ -479,6 +479,13 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
             ?? panelController?.currentScreenVisibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return (anchorRect, screen)
+    }
+
+    func positionPopover(animated: Bool) {
+        guard let panel, let bubbleView else { return }
+        let size = desiredCardSize()
+        let (anchorRect, screen) = popoverAnchor()
 
         let rawX = (anchorRect.midX - size.width / 2).rounded()
         let clampedX = min(
@@ -641,7 +648,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
             } else {
                 footerLabel.stringValue = dims
             }
-            hintLabel.stringValue = "↵ 粘贴 · 空格 关闭"
+            hintLabel.stringValue = "双击全屏 · 空格 关闭"
         case .color:
             let hex = loadedText.trimmingCharacters(in: .whitespacesAndNewlines)
             footerLabel.stringValue = "RGB " + (HexRGBA(hex: hex)?.rgbLabel ?? "—")
@@ -665,9 +672,24 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
     private var currentText: String { textView?.string ?? "" }
 
     @objc private func toggleExpanded() {
+        if item?.type == .image {
+            openImageViewer()
+            return
+        }
         isExpanded.toggle()
         applyModeConfiguration(placeCaretAtEnd: false)
         positionPopover(animated: true)
+    }
+
+    /// Shows the current image centered on screen, dimming everything else.
+    private func openImageViewer() {
+        guard let item, item.type == .image else { return }
+        let image = viewModel.environment.store.payloadData(for: item).flatMap(NSImage.init(data:))
+            ?? imageView?.image
+        guard let image else { return }
+        lightbox.show(image: image, info: footerLabel?.stringValue ?? "", on: panel?.screen) { [weak self] in
+            self?.panelController?.restoreKeyFocus()
+        }
     }
 
     @objc private func switchToEdit() {
@@ -816,17 +838,8 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         scroll.documentView = editor
         bubble.containerView.addSubview(scroll)
 
-        let image = NSImageView()
-        image.imageScaling = .scaleProportionallyUpOrDown
-        image.imageAlignment = .alignCenter
-        image.wantsLayer = true
-        image.layer?.cornerRadius = 6
-        image.layer?.cornerCurve = .continuous
-        image.layer?.masksToBounds = true
-        image.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        image.setContentCompressionResistancePriority(.init(1), for: .vertical)
-        image.setContentHuggingPriority(.init(1), for: .horizontal)
-        image.setContentHuggingPriority(.init(1), for: .vertical)
+        let image = ZoomableImageView()
+        image.onDoubleClickWhileDisabled = { [weak self] in self?.openImageViewer() }
         image.isHidden = true
         bubble.containerView.addSubview(image)
 

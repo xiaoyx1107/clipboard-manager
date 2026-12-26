@@ -469,8 +469,12 @@ public final class PanelController: NSObject, NSWindowDelegate {
         case 43 where !shift: vm.openSettingsHandler?(); return true // ⌘, open Settings
         case 44 where !shift: vm.showShortcutsPopover.toggle(); return true // ⌘/ shortcuts help
         case 45: vm.requestNewTextItem(); return true              // ⌘N
-        case 8 where shift: vm.copySelected(plainText: true); return true // ⇧⌘C
-        case 8: vm.copySelected(plainText: false); return true     // ⌘C
+        case 8:                                                    // ⌘C / ⇧⌘C copy, then close panel
+            if vm.copySelected(plainText: shift) {
+                vm.clearTransientNotice()
+                hide()
+            }
+            return true
         case 32: vm.clearStack(); return true                      // ⌘U
         case 3: focusSearchField(); return true                    // ⌘F
         case 46 where shift: vm.toggleRecording(); return true     // ⇧⌘M (respects standard ⌘M Minimize)
