@@ -7,20 +7,17 @@ import SwiftUI
 /// controls, dynamic pane title, and persisted active tab (`settings.md › Desktop (macOS)`).
 @MainActor
 public final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSWindowDelegate {
-    private static let paneWidth: CGFloat = 520
     private let settings: SettingsViewModel
     private let toolbar = NSToolbar(identifier: "ClipDeckSettingsToolbar")
 
     public init(settings: SettingsViewModel) {
         self.settings = settings
-        let initialTab = settings.selectedTab
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: Self.paneWidth, height: initialTab.preferredHeight),
+            contentRect: NSRect(origin: .zero, size: SettingsView.paneSize),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        window.title = initialTab.title
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
         window.toolbarStyle = .preference
@@ -31,13 +28,13 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
         toolbar.allowsUserCustomization = false
         toolbar.autosavesConfiguration = false
         toolbar.displayMode = .iconAndLabel
-        toolbar.selectedItemIdentifier = NSToolbarItem.Identifier(initialTab.rawValue)
         window.toolbar = toolbar
         window.delegate = self
+        syncWindow(to: settings.selectedTab)
         window.center()
 
         settings.onSelectedTabChanged = { [weak self] tab in
-            self?.syncWindow(to: tab, animated: true)
+            self?.syncWindow(to: tab)
         }
         settings.onAccessibilityFloatChanged = { [weak self] shouldFloat in
             guard let window = self?.window else { return }
@@ -57,24 +54,17 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
         }
         settings.refreshAccessibilityStatus()
         settings.refreshPinboards()
-        syncWindow(to: settings.selectedTab, animated: false)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
 
-    private func syncWindow(to tab: SettingsTab, animated: Bool) {
+    private func syncWindow(to tab: SettingsTab) {
         guard let window else { return }
         window.title = tab.title
         let targetID = NSToolbarItem.Identifier(tab.rawValue)
         if toolbar.selectedItemIdentifier != targetID {
             toolbar.selectedItemIdentifier = targetID
         }
-        let contentSize = NSSize(width: Self.paneWidth, height: tab.preferredHeight)
-        var targetFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
-        targetFrame.origin.x = window.frame.origin.x
-        targetFrame.origin.y = window.frame.maxY - targetFrame.height
-        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        window.setFrame(targetFrame, display: true, animate: shouldAnimate)
     }
 
     @objc private func toolbarItemClicked(_ sender: NSToolbarItem) {
@@ -123,6 +113,8 @@ public final class SettingsWindowController: NSWindowController, NSToolbarDelega
 
 /// Tabbed macOS settings content matching the active preference toolbar pane.
 public struct SettingsView: View {
+    static let paneSize = CGSize(width: 520, height: 620)
+
     @ObservedObject var settings: SettingsViewModel
     @ObservedObject private var preferences: PanelPreferences
     @ObservedObject private var recording: RecordingState
@@ -156,7 +148,7 @@ public struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: settings.selectedTab.preferredHeight)
+        .frame(width: Self.paneSize.width, height: Self.paneSize.height)
         .confirmationDialog(
             "确定清空全部剪贴板历史？",
             isPresented: $settings.showClearConfirmation,

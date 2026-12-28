@@ -39,17 +39,6 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .updates: return "arrow.down.circle"
         }
     }
-
-    public var preferredHeight: CGFloat {
-        switch self {
-        case .general: return 270
-        case .appearance: return 620
-        case .privacy: return 540
-        case .collections: return 360
-        case .permissions: return 230
-        case .updates: return 430
-        }
-    }
 }
 
 /// Human-friendly row for an excluded application (icon + localized display name, never raw bundle IDs).
@@ -146,7 +135,7 @@ public final class SettingsViewModel: ObservableObject {
     public var onHotkeyChanged: ((HotkeyManager.Hotkey) -> Void)?
     /// Live-repositions the main panel if open when height changes.
     public var onPanelHeightChanged: (() -> Void)?
-    /// Keeps the native preference toolbar window title and height synced with the active tab.
+    /// Keeps the window title and toolbar selection in sync with the active tab.
     public var onSelectedTabChanged: ((SettingsTab) -> Void)?
     /// Clears in-memory favicon slots when the user clears the favicon disk cache.
     public var onFaviconCacheCleared: (() -> Void)?

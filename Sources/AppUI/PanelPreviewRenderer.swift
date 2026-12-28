@@ -89,11 +89,10 @@ public enum PanelPreviewRenderer {
             sample.environment.preferences.panelAppearance.selectTheme(.paste)
             let settingsVM = SettingsViewModel(environment: sample.environment)
             settingsVM.selectedTab = .appearance
-            let settingsSize = CGSize(width: 520, height: SettingsTab.appearance.preferredHeight)
             for (suffix, appearanceName, mode) in [("settings-appearance-dark", NSAppearance.Name.darkAqua, ThemeAppearanceMode.dark),
                                                    ("settings-appearance-light", NSAppearance.Name.aqua, ThemeAppearanceMode.light)] {
                 sample.environment.preferences.panelAppearance.appearanceMode = mode
-                if let png = render(SettingsView(settings: settingsVM), size: settingsSize, appearance: appearanceName) {
+                if let png = render(SettingsView(settings: settingsVM), size: SettingsView.paneSize, appearance: appearanceName) {
                     let url = directory.appendingPathComponent("\(suffix).png")
                     try png.write(to: url)
                     print("wrote \(url.path)")
