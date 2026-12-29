@@ -83,6 +83,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var showClearConfirmation = false
     @Published public var pendingDeletePinboard: CollectionDTO?
     @Published public var newPinboardName = ""
+    @Published var editingPinboardID: UUID?
     @Published public private(set) var pinboards: [CollectionDTO] = []
     @Published public var pinboardDrafts: [UUID: String] = [:]
     public let pinboardReorder = CollectionReorderState(spacing: 0, fallbackSize: 38)

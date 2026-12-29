@@ -119,6 +119,7 @@ public struct SettingsView: View {
     @ObservedObject private var preferences: PanelPreferences
     @ObservedObject private var recording: RecordingState
     @ObservedObject private var pinboardReorder: CollectionReorderState
+    @FocusState private var focusedBoard: UUID?
     @ObservedObject private var updater: UpdateService
     @ObservedObject private var accessibility = DisplayAccessibilityState.shared
 
@@ -187,7 +188,7 @@ public struct SettingsView: View {
 
     private var generalPane: some View {
         Form {
-            Section {
+            Section("启动与唤起") {
                 Toggle("登录时启动", isOn: $settings.launchAtLogin)
 
                 LabeledContent("唤起快捷键") {
@@ -235,11 +236,23 @@ public struct SettingsView: View {
                         }
                     }
                 }
+            }
+
+            Section("剪贴板面板") {
+                VStack(spacing: 14) {
+                    panelHeightPreview
+                    Text("面板会从鼠标所在屏幕的底部展开。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
 
                 LabeledContent("面板高度") {
                     HStack(spacing: 10) {
                         Slider(value: $settings.panelHeightPercent, in: 25...100, step: 5)
                             .accessibilityLabel("面板高度")
+                            .accessibilityValue("\(Int(settings.panelHeightPercent))%")
                             .frame(width: 190)
                         Text(Int(settings.panelHeightPercent) == 100 ? "全屏" : "\(Int(settings.panelHeightPercent))% 屏幕高度")
                             .foregroundStyle(.secondary)
@@ -247,6 +260,58 @@ public struct SettingsView: View {
                             .frame(width: 100, alignment: .trailing)
                     }
                 }
+            }
+        }
+    }
+
+    private var panelHeightPreview: some View {
+        let screenHeight: CGFloat = 230
+        let screen = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return LinearGradient(colors: [.indigo, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 4) {
+                        ForEach([Color.red, .yellow, .green], id: \.self) { color in
+                            Circle().fill(color).frame(width: 6, height: 6)
+                        }
+                    }
+                    Divider()
+                    ForEach([100, 168, 140], id: \.self) { width in
+                        Capsule().fill(.quaternary).frame(width: CGFloat(width), height: 5)
+                    }
+                }
+                .padding(14)
+                .frame(width: 224)
+                .background(.background, in: RoundedRectangle(cornerRadius: 7))
+                .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+                .offset(y: -16)
+            }
+            .overlay(alignment: .bottom) {
+                miniatureCards
+                    .frame(maxHeight: 53)
+                    .padding(8)
+                    .frame(height: screenHeight * settings.panelHeightPercent / 100, alignment: .top)
+                    .background(Color(nsColor: preferences.panelAppearance.tint))
+            }
+            .frame(width: 368, height: screenHeight)
+            .clipShape(screen)
+            .overlay(screen.strokeBorder(.black.opacity(0.8), lineWidth: 4))
+            .accessibilityHidden(true)
+    }
+
+    private var miniatureCards: some View {
+        let theme = preferences.panelAppearance.theme
+        return HStack(spacing: 6) {
+            ForEach([2, 7, 4, 9, 1, 6], id: \.self) { hue in
+                VStack(alignment: .leading, spacing: 5) {
+                    theme.headerColor(forHue: CGFloat(hue) / 12, increaseContrast: accessibility.increaseContrast)
+                        .frame(height: 12)
+                    Capsule().fill(.tertiary).frame(width: 30, height: 3).padding(.leading, 5)
+                    Capsule().fill(.quaternary).frame(width: 21, height: 3).padding(.leading, 5)
+                    Spacer(minLength: 0)
+                }
+                .background(.background)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
             }
         }
     }
@@ -412,39 +477,100 @@ public struct SettingsView: View {
     private var collectionsPane: some View {
         let allBoards = settings.pinboards
         let orderedBoards = pinboardReorder.orderedCollections(from: allBoards)
-        return Form {
-            Section {
-                if allBoards.isEmpty {
-                    Text("还没有收藏夹。在下方输入名称创建，或在面板中右键卡片收藏。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(orderedBoards.enumerated()), id: \.element.id) { displayIndex, board in
-                            pinboardRow(
-                                board,
-                                allBoards: allBoards,
-                                isLast: displayIndex == orderedBoards.count - 1
-                            )
-                        }
-                    }
-                    .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.2), value: pinboardReorder.displayOrder)
-                    .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.16), value: pinboardReorder.draggingID)
-                }
-
-                HStack(spacing: 8) {
-                    TextField("新建收藏夹名称", text: $settings.newPinboardName)
-                        .textFieldStyle(.roundedBorder)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("新建收藏夹").font(.headline)
+                HStack(spacing: 12) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.title2)
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                    TextField("输入收藏夹名称", text: $settings.newPinboardName)
+                        .textFieldStyle(.plain)
                         .onSubmit { settings.createPinboard() }
                     Button("新建") { settings.createPinboard() }
+                        .buttonStyle(.borderedProminent)
                         .disabled(settings.newPinboardName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                .padding(.horizontal, 14)
+                .frame(height: 52)
+                .background(.quinary, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .padding(20)
 
-                Text("拖动左侧手柄或在面板标签栏直接拖动可调整顺序。按回车或关闭设置窗口时自动保存重命名；删除收藏夹不会删除历史记录。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if allBoards.isEmpty {
+                ContentUnavailableView(
+                    "还没有收藏夹", systemImage: "folder.badge.plus",
+                    description: Text("在上方输入名称，或右键点击面板中的卡片。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("我的收藏夹").font(.headline)
+                        VStack(spacing: 0) {
+                            ForEach(orderedBoards) { board in
+                                pinboardRow(board, allBoards: allBoards, isLast: board.id == orderedBoards.last?.id)
+                            }
+                        }
+                        .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.2), value: pinboardReorder.displayOrder)
+                        .animation(accessibility.reduceMotion ? nil : .snappy(duration: 0.16), value: pinboardReorder.draggingID)
+                        .background(.quinary, in: RoundedRectangle(cornerRadius: 12))
+                        Text(allBoards.count > 1 ? "拖动左侧手柄调整顺序，点按名称可重命名。" : "点按名称可重命名。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 2)
+
+                        Text("面板预览")
+                            .font(.headline)
+                            .padding(.top, 20)
+                        collectionPreview(orderedBoards)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
+        .onChange(of: focusedBoard) { previous, _ in
+            guard let previous else { return }
+            settings.commitRename(id: previous)
+            if settings.editingPinboardID == previous { settings.editingPinboardID = nil }
+        }
+        .onDisappear { settings.editingPinboardID = nil }
+    }
+
+    private func collectionPreview(_ boards: [CollectionDTO]) -> some View {
+        let tabs = HStack(spacing: 18) {
+            Label("剪贴板", systemImage: "clock.arrow.circlepath")
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(.quaternary, in: Capsule())
+            ForEach(boards) { board in
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(CollectionsController.dotColor(for: board, in: settings.pinboards))
+                        .frame(width: 8, height: 8)
+                    Text(settings.pinboardDrafts[board.id] ?? board.name)
+                        .lineLimit(1)
+                        .frame(maxWidth: 126)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .font(.callout.weight(.medium))
+        return VStack(spacing: 16) {
+            ViewThatFits(in: .horizontal) {
+                tabs.fixedSize()
+                ScrollView(.horizontal) { tabs }
+            }
+            miniatureCards
+                .frame(height: 70)
+                .accessibilityHidden(true)
+        }
+        .padding(16)
+        .background(Color(nsColor: preferences.panelAppearance.tint), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.separator, lineWidth: 0.5))
     }
 
     private func pinboardRow(_ board: CollectionDTO, allBoards: [CollectionDTO], isLast: Bool) -> some View {
@@ -452,89 +578,93 @@ public struct SettingsView: View {
         let persistedIndex = allBoards.firstIndex(where: { $0.id == board.id }) ?? 0
         let dotColor = CollectionsController.dotColor(for: board, in: allBoards)
         let canReorder = allBoards.count > 1
-        return HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(canReorder ? .secondary : .quaternary)
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 8, height: 8)
-            }
-            .frame(width: 28, height: 28)
-            .contentShape(Rectangle())
-            .overlay {
-                ReorderDragOverlay(
-                    axis: .vertical,
-                    isReorderEnabled: canReorder,
-                    hoverCursor: .openHand,
-                    toolTip: canReorder ? "上下拖动调整顺序" : board.name,
-                    onDragChanged: { delta in
-                        pinboardReorder.updateDrag(
-                            id: board.id,
-                            translation: delta,
-                            currentIDs: settings.pinboards.map(\.id)
-                        )
-                    },
-                    onDragEnded: {
-                        pinboardReorder.endDrag { orderedIDs in
-                            settings.reorderPinboards(orderedIDs: orderedIDs)
-                        }
-                    },
-                    onDragCancelled: {
-                        pinboardReorder.cancelDrag()
-                    }
+        let dragHandle = ReorderDragOverlay(
+            axis: .vertical,
+            isReorderEnabled: canReorder,
+            hoverCursor: .openHand,
+            toolTip: canReorder ? "上下拖动调整顺序" : board.name,
+            onDragChanged: { delta in
+                pinboardReorder.updateDrag(
+                    id: board.id,
+                    translation: delta,
+                    currentIDs: settings.pinboards.map(\.id)
                 )
+            },
+            onDragEnded: {
+                pinboardReorder.endDrag { orderedIDs in
+                    settings.reorderPinboards(orderedIDs: orderedIDs)
+                }
+            },
+            onDragCancelled: {
+                pinboardReorder.cancelDrag()
             }
+        )
+        return HStack(spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .opacity(canReorder ? 1 : 0)
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 21))
+                    .foregroundStyle(dotColor.gradient)
+            }
+            .frame(height: 36)
+            .contentShape(Rectangle())
+            .overlay(dragHandle)
             .accessibilityLabel("拖动调整「\(board.name)」顺序")
 
-            TextField("名称", text: Binding(
-                get: { settings.pinboardDrafts[board.id] ?? board.name },
-                set: { settings.pinboardDrafts[board.id] = $0 }
-            ))
-            .textFieldStyle(.roundedBorder)
-            .onSubmit { settings.commitRename(id: board.id) }
+            if settings.editingPinboardID == board.id {
+                TextField("名称", text: Binding(
+                    get: { settings.pinboardDrafts[board.id] ?? board.name },
+                    set: { settings.pinboardDrafts[board.id] = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .focused($focusedBoard, equals: board.id)
+                .onAppear { focusedBoard = board.id }
+                .onSubmit { focusedBoard = nil }
+                .onExitCommand {
+                    settings.pinboardDrafts[board.id] = board.name
+                    focusedBoard = nil
+                }
+            } else {
+                Button {
+                    settings.editingPinboardID = board.id
+                } label: {
+                    Text(board.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("重命名「\(board.name)」")
+                .accessibilityLabel("重命名「\(board.name)」")
+            }
 
             Text("\(board.itemCount) 项")
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
-                .frame(width: 48, alignment: .trailing)
+                .fixedSize()
+                .frame(minWidth: 48, minHeight: 28, alignment: .trailing)
                 .contentShape(Rectangle())
-                .overlay {
-                    ReorderDragOverlay(
-                        axis: .vertical,
-                        isReorderEnabled: canReorder,
-                        hoverCursor: .openHand,
-                        toolTip: canReorder ? "上下拖动调整顺序" : nil,
-                        onDragChanged: { delta in
-                            pinboardReorder.updateDrag(
-                                id: board.id,
-                                translation: delta,
-                                currentIDs: settings.pinboards.map(\.id)
-                            )
-                        },
-                        onDragEnded: {
-                            pinboardReorder.endDrag { orderedIDs in
-                                settings.reorderPinboards(orderedIDs: orderedIDs)
-                            }
-                        },
-                        onDragCancelled: {
-                            pinboardReorder.cancelDrag()
-                        }
-                    )
-                }
+                .overlay(dragHandle)
 
-            Button(role: .destructive) {
-                settings.pendingDeletePinboard = board
+            Menu {
+                pinboardActions(board, index: persistedIndex)
             } label: {
-                Image(systemName: "trash")
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 16))
             }
-            .help("删除收藏夹（历史项保留）")
-            .accessibilityLabel("删除收藏夹 \(board.name)")
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 28, height: 28)
+            .help("更多操作")
+            .accessibilityLabel("「\(board.name)」的更多操作")
         }
-        .padding(.vertical, 5)
-        .padding(.horizontal, 4)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
         .background(
             AxisSizeReporter(axis: .vertical) { height in
                 pinboardReorder.updateSize(height, for: board.id)
@@ -547,7 +677,7 @@ public struct SettingsView: View {
         )
         .overlay(alignment: .bottom) {
             if !isLast && !isDragging {
-                Divider().padding(.leading, 32)
+                Divider().padding(.leading, 80)
             }
         }
         .offset(y: isDragging ? pinboardReorder.dragOffset : 0)
@@ -555,18 +685,7 @@ public struct SettingsView: View {
             if isDragging { transaction.animation = nil }
         }
         .zIndex(isDragging ? 10 : 0)
-        .contextMenu {
-            if canReorder {
-                Button("上移") { settings.movePinboard(id: board.id, by: -1) }
-                    .disabled(persistedIndex == 0)
-                Button("下移") { settings.movePinboard(id: board.id, by: 1) }
-                    .disabled(persistedIndex == allBoards.count - 1)
-                Divider()
-            }
-            Button("删除收藏夹…", role: .destructive) {
-                settings.pendingDeletePinboard = board
-            }
-        }
+        .contextMenu { pinboardActions(board, index: persistedIndex) }
         .accessibilityAction(named: "上移") {
             settings.movePinboard(id: board.id, by: -1)
         }
@@ -575,21 +694,45 @@ public struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private func pinboardActions(_ board: CollectionDTO, index: Int) -> some View {
+        Button("重命名") { settings.editingPinboardID = board.id }
+        if settings.pinboards.count > 1 {
+            Button("上移") { settings.movePinboard(id: board.id, by: -1) }
+                .disabled(index == 0)
+            Button("下移") { settings.movePinboard(id: board.id, by: 1) }
+                .disabled(index == settings.pinboards.count - 1)
+        }
+        Divider()
+        Button("删除收藏夹…", role: .destructive) {
+            settings.pendingDeletePinboard = board
+        }
+    }
+
     private var permissionsPane: some View {
-        Form {
-            Section {
-                LabeledContent("辅助功能（模拟粘贴）") {
-                    if settings.isAccessibilityGranted {
-                        Label("已授权", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    } else {
-                        Button("去授权") { settings.requestAccessibilityPermission() }
-                    }
-                }
-                Text("授权后支持自动粘贴（⌘V）与粘贴队列；未授权时仅复制到剪贴板。")
-                    .font(.caption)
+        let granted = settings.isAccessibilityGranted
+        return VStack(spacing: 24) {
+            VStack(spacing: 12) {
+                Image(systemName: granted ? "checkmark.shield.fill" : "lock.shield.fill")
+                    .font(.system(size: 54))
+                    .foregroundStyle(granted ? Color.green : Color.accentColor)
+                    .accessibilityHidden(true)
+                Text(granted ? "辅助功能已授权" : "辅助功能未授权")
+                    .font(.title2.bold())
+                Text(granted
+                    ? "在面板中按回车即可粘贴到原来的窗口。\n使用粘贴队列时，每按一次 ⌘V 就会粘贴下一项。"
+                    : "授权后，ClipDeck 可以模拟 ⌘V 自动粘贴。\n未授权时仍可复制记录，再按 ⌘V 手动粘贴。")
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(4)
                     .foregroundStyle(.secondary)
-                if !settings.isAccessibilityGranted, let appURL = settings.draggableAppBundleURL {
+            }
+            if !granted {
+                Button("去授权") { settings.requestAccessibilityPermission() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .accessibilityHint("打开系统设置中的辅助功能权限列表")
+                if let appURL = settings.draggableAppBundleURL {
+                    Divider()
                     HStack(spacing: 14) {
                         DraggableAppBundleView(
                             appURL: appURL,
@@ -598,48 +741,43 @@ public struct SettingsView: View {
                         )
                         .frame(width: 176, height: 54)
 
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("拖进系统设置即可添加")
-                                .font(.callout.weight(.medium))
-                            Text("点「去授权」后，将左侧图标拖入权限列表并打开开关。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
+                        Text("如果列表里没有 ClipDeck，请将左侧图标拖入列表并打开开关。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.vertical, 2)
                 }
             }
         }
+        .frame(maxWidth: 410)
     }
 
     private var updatesPane: some View {
         Form {
             Section {
-                HStack(spacing: 12) {
+                VStack(spacing: 8) {
                     Image(nsImage: NSApp.applicationIconImage)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 38, height: 38)
+                        .frame(width: 80, height: 80)
                         .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(spacing: 4) {
                         Text("ClipDeck")
-                            .font(.headline)
+                            .font(.title2.bold())
                         Text(currentVersionLabel)
-                            .font(.caption)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
-
-                    Spacer()
 
                     Button("检查更新") {
                         updater.checkForUpdates(userInitiated: true)
                     }
                     .disabled(updater.isBusy)
                 }
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity)
 
                 updateStatusContent
             }
