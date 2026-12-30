@@ -2,7 +2,7 @@ import AppStorage
 import QuartzCore
 import SwiftUI
 
-/// A square history card with a theme-styled source header, content preview, and footer metadata.
+/// A history card with a fixed source header and footer around a flexible preview.
 struct ItemCardView: View {
     let item: ClipItemDTO
     /// Read only by the ring and the multi-select mark below: moving the
@@ -13,8 +13,7 @@ struct ItemCardView: View {
     @ObservedObject var fileIcon: MediaSlot
     @ObservedObject var sourceIcon: MediaSlot
     @ObservedObject var favicon: MediaSlot
-    /// Side length; cards are square.
-    let side: CGFloat
+    let size: CGSize
     let previewFontSize: CGFloat
     var shortcutIndex: Int? = nil
     var theme: PanelThemeStyle = .paste
@@ -27,7 +26,8 @@ struct ItemCardView: View {
     static let padding: CGFloat = 13
 
     private var cardRadius: CGFloat { theme.cardCornerRadius }
-    private var resolvedHeaderHeight: CGFloat { theme.headerHeight }
+    private var isCompact: Bool { size.height < 140 }
+    private var resolvedHeaderHeight: CGFloat { isCompact ? 30 : theme.headerHeight }
 
     var body: some View {
         let shadow = theme.cardShadowStyle
@@ -35,24 +35,24 @@ struct ItemCardView: View {
             CardBackdrop(theme: theme, reduceTransparency: reduceTransparency)
 
             VStack(alignment: .leading, spacing: 0) {
-                header
+                if isCompact { compactHeader } else { header }
 
                 VStack(alignment: .leading, spacing: 0) {
                     preview
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .clipped()
-                    Spacer(minLength: 4)
-                    footer
+                        .padding(.bottom, isCompact ? 7 : 4)
+                    if !isCompact { footer }
                 }
                 .padding(.horizontal, Self.padding)
                 .padding(.top, bodyTopPadding)
             }
 
-            if showsFloatingIcon {
+            if !isCompact && showsFloatingIcon {
                 floatingIconOverlay
             }
         }
-        .frame(width: side, height: side)
+        .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
@@ -71,6 +71,7 @@ struct ItemCardView: View {
     }
 
     private var bodyTopPadding: CGFloat {
+        if isCompact { return 6 }
         switch theme.headerStyle {
         case .pasteFloating, .midnightGradient:
             // Clears the floating icon's 5-6 pt overhang below the header seam cleanly.
@@ -130,6 +131,26 @@ struct ItemCardView: View {
 
     private var headerBaseColor: Color {
         Color(nsColor: headerBaseNSColor)
+    }
+
+    /// Keep the source and quick-paste shortcut visible even with the queue
+    /// open at 25% height. The remaining space belongs to the preview.
+    private var compactHeader: some View {
+        HStack(spacing: 4) {
+            if let icon = sourceIcon.image {
+                Image(nsImage: icon).resizable().frame(width: 18, height: 18)
+            }
+            Text(item.type.displayName).lineLimit(1)
+            if isPinned { Image(systemName: "pin.fill") }
+            MultiSelectMark(selection: selection, id: item.id)
+            Spacer(minLength: 0)
+            if let shortcutIndex { Text("⌘\(shortcutIndex)").monospacedDigit() }
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(Color(nsColor: PanelThemeStyle.headerInk(on: headerBaseNSColor).primary))
+        .padding(.horizontal, 9)
+        .frame(height: resolvedHeaderHeight)
+        .background(headerBaseColor)
     }
 
     @ViewBuilder
@@ -535,6 +556,12 @@ struct ItemCardView: View {
 
     // MARK: - Preview
 
+    /// Bucket Retina thumbnail sizes so small changes don't restart decoding.
+    static func thumbnailPixels(for size: CGSize) -> Int {
+        let longestEdge = max(size.width - 2 * padding, size.height - 72)
+        return max(MediaSlot.prefetchPixels, Int(ceil(longestEdge / 64)) * 128)
+    }
+
     @ViewBuilder
     private var preview: some View {
         switch item.type {
@@ -548,7 +575,7 @@ struct ItemCardView: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(theme.cardBorderColor(increaseContrast: increaseContrast), lineWidth: 0.5)
                     )
-                    .frame(maxWidth: min(side * 0.82, image.size.width), maxHeight: min(side * 0.60, image.size.height))
+                    .frame(maxWidth: image.size.width, maxHeight: image.size.height)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Image(systemName: "photo")
@@ -585,26 +612,31 @@ struct ItemCardView: View {
     @ViewBuilder
     private var textPreview: some View {
         let isCode = Self.looksLikeCode(item.previewText)
-        let size = isCode ? max(11, previewFontSize - 1.5) : previewFontSize
-        let availableHeight = max(24, side - resolvedHeaderHeight - bodyTopPadding - 32)
-        let lines = max(1, Int(availableHeight / (size * 1.42)))
+        let fontSize = isCode ? max(11, previewFontSize - 1.5) : previewFontSize
+        let availableHeight = size.height - resolvedHeaderHeight - bodyTopPadding - (isCompact ? 7 : 32)
+        let lines = max(1, Int(availableHeight / (fontSize * 1.42)))
+        // The stored preview ends at 500 characters. Use a bounded prefix of
+        // the resident text for larger cards, without reading payloads from disk.
+        let text = lines > 10
+            ? String((item.plainText ?? item.previewText).prefix(1800))
+            : item.previewText
         if isCode {
-            Text(item.previewText)
-                .font(.system(size: size, design: .monospaced))
+            Text(text)
+                .font(.system(size: fontSize, design: .monospaced))
                 .lineSpacing(2)
                 .lineLimit(max(1, lines - 1))
                 .multilineTextAlignment(.leading)
                 .foregroundStyle(theme.primaryTextColor)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 7)
+                .padding(.vertical, isCompact ? 2 : 7)
                 .background(
                     theme.codeBlockFill,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
         } else {
-            Text(item.previewText)
-                .font(.system(size: size))
+            Text(text)
+                .font(.system(size: fontSize))
                 .lineSpacing(2.5)
                 .lineLimit(lines)
                 .multilineTextAlignment(.leading)
@@ -624,9 +656,9 @@ struct ItemCardView: View {
             if title.lowercased() != host.lowercased() { return host }
             return nil
         }()
-        let compact = side < 195
+        let compact = size.height < 195
         return VStack(spacing: compact ? 7 : 10) {
-            linkHeroIcon(compact: compact)
+            if size.height >= 160 { linkHeroIcon }
 
             VStack(spacing: 3) {
                 Text(title)
@@ -635,13 +667,13 @@ struct ItemCardView: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(subtitle == nil ? 2 : 1)
                     .truncationMode(.middle)
-                if let subtitle {
+                if let subtitle, size.height >= 190 {
                     Text(subtitle)
                         .font(.system(size: 11.5))
                         .lineSpacing(1.5)
                         .foregroundStyle(theme.secondaryTextColor)
                         .multilineTextAlignment(.center)
-                        .lineLimit(2)
+                        .lineLimit(size.height >= 280 ? 4 : 2)
                         .truncationMode(.middle)
                 }
             }
@@ -650,15 +682,18 @@ struct ItemCardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
+    private var iconSide: CGFloat {
+        min(88, max(32, (size.height * 0.225).rounded()))
+    }
+
     /// Adaptive Paste-style hero icon squircle:
     /// - Full-bleed opaque icons render edge-to-edge like native macOS app icons.
     /// - Transparent colorful logos sit on a sleek frosted tile (never a harsh white sticker on dark cards).
     /// - Transparent dark monochrome logos automatically receive a crisp light pearl tile in dark mode.
     @ViewBuilder
-    private func linkHeroIcon(compact: Bool) -> some View {
-        let tileSide: CGFloat = compact ? 42 : 52
-        let tileRadius: CGFloat = compact ? 10.5 : 13
-        let shape = RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
+    private var linkHeroIcon: some View {
+        let tileSide = iconSide
+        let shape = RoundedRectangle(cornerRadius: tileSide / 4, style: .continuous)
 
         if showFavicon, let icon = favicon.image {
             let style = favicon.faviconStyle
@@ -678,9 +713,7 @@ struct ItemCardView: View {
                     .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 2.5)
                     .accessibilityHidden(true)
             } else {
-                let innerSide: CGFloat = style.isSmallSource
-                    ? (compact ? 22 : 26)
-                    : (compact ? 28 : 34)
+                let innerSide = style.isSmallSource ? min(28, tileSide / 2) : tileSide * 0.66
                 let tileFill: Color = style.needsLightBacking
                     ? Color(nsColor: .clipDynamic(
                         light: NSColor.black.withAlphaComponent(0.045),
@@ -717,7 +750,7 @@ struct ItemCardView: View {
             ZStack {
                 shape.fill(headerBaseColor.opacity(0.14))
                 Image(systemName: "globe")
-                    .font(.system(size: compact ? 18 : 22, weight: .medium))
+                    .font(.system(size: tileSide * 0.42, weight: .medium))
                     .foregroundStyle(headerBaseColor)
             }
             .frame(width: tileSide, height: tileSide)
@@ -733,27 +766,31 @@ struct ItemCardView: View {
         let folder = (paths.first ?? item.previewText) as NSString
         let parentPath = (folder.deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
         return VStack(spacing: 8) {
-            if let icon = fileIcon.image {
-                Image(nsImage: icon)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 50, height: 50)
-            } else {
-                Image(systemName: paths.count > 1 ? "doc.on.doc" : "doc")
-                    .font(.system(size: 34))
-                    .foregroundStyle(theme.secondaryTextColor)
+            if size.height >= 170 {
+                if let icon = fileIcon.image {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: iconSide, height: iconSide)
+                } else {
+                    Image(systemName: paths.count > 1 ? "doc.on.doc" : "doc")
+                        .font(.system(size: iconSide * 0.68))
+                        .foregroundStyle(theme.secondaryTextColor)
+                }
             }
             VStack(spacing: 3) {
                 Text(item.previewText)
                     .font(.system(size: previewFontSize, weight: .semibold))
                     .foregroundStyle(theme.primaryTextColor)
                     .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                Text(paths.count > 1 ? "及其他 \(paths.count - 1) 个项目" : parentPath)
-                    .font(.system(size: 11))
-                    .foregroundStyle(theme.secondaryTextColor)
-                    .lineLimit(1)
-                    .truncationMode(.head)
+                    .lineLimit(size.height >= 280 ? 4 : 2)
+                if size.height >= 190 {
+                    Text(paths.count > 1 ? "及其他 \(paths.count - 1) 个项目" : parentPath)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.secondaryTextColor)
+                        .lineLimit(size.height >= 280 ? 2 : 1)
+                        .truncationMode(.head)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -769,8 +806,7 @@ struct ItemCardView: View {
                 }
                 Color(hex: hex) ?? .gray
             }
-            .frame(minHeight: 50, maxHeight: 84)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -781,6 +817,8 @@ struct ItemCardView: View {
             )
             Text(hex)
                 .font(.system(size: previewFontSize, design: .monospaced).weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
                 .foregroundStyle(theme.primaryTextColor)
         }
     }

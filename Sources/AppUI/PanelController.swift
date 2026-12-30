@@ -110,7 +110,7 @@ public final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func cardScreenRect(at index: Int) -> NSRect? {
-        guard var rect = layout.scrollMetrics.cardScreenRect(at: index, side: layout.cardSide) else {
+        guard var rect = layout.scrollMetrics.cardScreenRect(at: index, grid: layout.grid) else {
             return nil
         }
         // Compensate if queried while the panel is still sliding into its resting frame.
@@ -250,6 +250,13 @@ public final class PanelController: NSObject, NSWindowDelegate {
         viewModel.selectedID = id
     }
 
+    private func moveCard(column: Int = 0, row: Int = 0) {
+        let items = viewModel.items
+        guard let index = items.firstIndex(where: { $0.id == viewModel.selectedID }) else { return }
+        let next = layout.grid.neighbor(of: index, column: column, row: row, count: items.count)
+        if next != index { viewModel.selectedID = items[next].id }
+    }
+
     private func positionPanel() {
         // Open on whichever display currently holds the pointer, falling back to main.
         let mouse = NSEvent.mouseLocation
@@ -259,10 +266,8 @@ public final class PanelController: NSObject, NSWindowDelegate {
         // The whole screen, not `visibleFrame`: the visible frame stops above the
         // Dock, which left a strip of Dock showing under the panel.
         guard let full = screen?.frame else { return }
-        // Full screen width, 30% of the screen height, flush with the bottom
-        // edge of the screen.
-        let stored = UserDefaults.standard.double(forKey: "panelHeightPercent")
-        let percent = (25...100).contains(stored) ? stored : 30
+        // Full screen width, configured height, flush with the bottom of the screen.
+        let percent = viewModel.environment.preferences.panelHeightPercent
         let height = full.height * percent / 100
         let target = NSRect(x: full.minX, y: full.minY, width: full.width, height: height)
         targetPanelFrame = target
@@ -379,7 +384,9 @@ public final class PanelController: NSObject, NSWindowDelegate {
         case 126 where plainModifiers == .command: vm.selectFirst(); return true
         case 125 where plainModifiers == .command: vm.selectLast(); return true
         case 125 where searchEditing: leaveSearch(); return true
-        case 125, 126: return true // The history has one row.
+        case 125: moveCard(row: 1); return true
+        case 126 where searchEditing: return true
+        case 126: moveCard(row: -1); return true
         case 115: vm.selectFirst(); return true                         // Home, fn+←
         case 119: vm.selectLast(); return true                          // End, fn+→
         case 116: vm.moveSelection(byPage: -1, pageSize: layout.visibleCards); return true             // Page Up, fn+↑
@@ -414,8 +421,8 @@ public final class PanelController: NSObject, NSWindowDelegate {
         }
 
         switch event.keyCode {
-        case 123: vm.moveSelection(by: -1); return true // ←
-        case 124: vm.moveSelection(by: 1); return true  // →
+        case 123: moveCard(column: -1); return true // ←
+        case 124: moveCard(column: 1); return true  // →
         case 49 where plainModifiers.isEmpty:
             if event.isARepeat { return true }
             if hasShift { vm.toggleMultiSelect() } else { vm.togglePreviewSelected() }
@@ -492,11 +499,26 @@ public final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    private var canDismissOnResignKey: Bool {
+        viewModel.isPanelVisible && !isPresentingModal && NSApp.modalWindow == nil
+            && itemPopover?.isKeyOrActivating != true
+    }
+
     public func windowDidResignKey(_ notification: Notification) {
-        guard !isPresentingModal,
-              NSApp.modalWindow == nil,
-              itemPopover?.isKeyOrActivating != true else { return }
-        hide()
+        guard canDismissOnResignKey else { return }
+        guard itemPopover?.isVisible == true else {
+            hide()
+            return
+        }
+
+        // On mouse down AppKit resigns the host before the preview becomes key
+        // and before its Edit button can run. Check the destination after the transfer.
+        let token = animationToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.animationToken == token, !self.panel.isKeyWindow,
+                  self.canDismissOnResignKey else { return }
+            self.hide()
+        }
     }
 }
 

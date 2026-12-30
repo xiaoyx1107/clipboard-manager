@@ -376,7 +376,18 @@ struct HistoryChecks {
         let oldest = try reopenStore.recordItem(.init(type: .text, plainText: "reopen-match oldest", previewText: "reopen-match oldest"))
         let middle = try reopenStore.recordItem(.init(type: .text, plainText: "reopen-match middle", previewText: "reopen-match middle"))
         let newest = try reopenStore.recordItem(.init(type: .text, plainText: "reopen-match newest", previewText: "reopen-match newest"))
-        let reopenEnv = AppEnvironment(store: reopenStore)
+        let suiteName = "com.clipdeck.height-checks.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let reopenEnv = AppEnvironment(store: reopenStore, defaults: defaults)
+        let settings = SettingsViewModel(environment: reopenEnv)
+        check(settings.panelHeightPercent == 30, "panel height defaults to 30 percent")
+        settings.panelHeightPercent = 80
+        var resizeCount = 0
+        settings.onPanelHeightChanged = { resizeCount += 1 }
+        settings.resetPanelHeight()
+        check(settings.panelHeightPercent == 30 && defaults.double(forKey: "panelHeightPercent") == 30
+              && resizeCount == 1, "resetting height persists 30 percent and resizes the panel once")
         let reopenVM = HistoryViewModel(environment: reopenEnv)
         let panelController = PanelController(viewModel: reopenVM)
         defer { panelController.hide() }
@@ -391,6 +402,8 @@ struct HistoryChecks {
         panelController.show()
         check(reopenVM.selectedID == newest.id && reopenVM.multiSelection.isEmpty,
               "opening panel selects first item and clears multi-selection")
+
+        await checkPreviewEditClick(controller: panelController, model: reopenVM, item: newest)
 
         // Reopening after moving selection and capturing a newer item selects the new first item.
         reopenVM.selectedID = middle.id
@@ -425,7 +438,71 @@ struct HistoryChecks {
         scrollMetrics.scrollToStart()
         check(scrollMetrics.currentOffset == 0, "scrollToStart resets horizontal scroll offset to leading edge")
 
+        runCardGridChecks()
         try await runCollectionReorderAndUpdateChecks()
+    }
+
+    static func checkPreviewEditClick(controller: PanelController, model: HistoryViewModel, item: ClipItemDTO) async {
+        let editor = ItemEditorController(viewModel: model, panelController: controller)
+        controller.itemPopover = editor
+        defer { editor.close() }
+        editor.togglePreview(item: item)
+
+        // On mouse down AppKit resigns the host before the child is key.
+        // Reproduce that order without requiring a foreground app on CI.
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        editor.enterEditMode()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        check(model.isPanelVisible && editor.isVisible && editor.mode == .edit
+              && editor.displayedText == item.plainText,
+              "preview key transfer keeps history open and enters edit mode with the original text")
+    }
+
+    static func runCardGridChecks() {
+        func layout(_ panelHeight: CGFloat, queue: CGFloat = 0) -> CardGridLayout {
+            let margins = 2 * PanelController.margin
+            let size = CGSize(width: 1889 - margins,
+                              height: panelHeight - margins - HistoryView.toolbarHeight - queue)
+            return CardGridLayout(stripSize: size, queueHeight: queue)
+        }
+
+        let compact = layout(276)
+        let half = layout(461)
+        let full = layout(922)
+        check(compact.rows == 1 && compact.cardSize.width == compact.cardSize.height
+              && compact.cardSize.height < HistoryView.cardSide,
+              "compact panels keep the dense single row")
+        check(half.rows == 1 && half.cardSize.height > half.cardSize.width
+              && half.cardSize.width > HistoryView.cardSide && half.cardSize.height > 350,
+              "a 461 pt panel gives the extra height and width to its previews")
+        check(full.rows == 2 && full.pageSize == 10
+              && full.frame(at: 1).minX == full.frame(at: 0).minX
+              && full.frame(at: 1).minY > full.frame(at: 0).maxY
+              && full.frame(at: 2).minX > full.frame(at: 0).maxX,
+              "the full-height grid pages by whole columns and locates cards in both rows")
+        let withQueue = layout(680, queue: 40)
+        check(withQueue.rows == layout(680).rows && withQueue.cardSize.height < layout(680).cardSize.height,
+              "opening the paste queue near a row breakpoint preserves column order")
+        check(full.neighbor(of: 0, column: 0, row: 1, count: 5) == 1
+              && full.neighbor(of: 1, column: 0, row: 1, count: 5) == 1
+              && full.neighbor(of: 1, column: 1, row: 0, count: 5) == 3
+              && full.neighbor(of: 3, column: 1, row: 0, count: 5) == 4
+              && full.neighbor(of: 4, column: -1, row: 0, count: 5) == 2,
+              "arrow navigation respects row edges and an incomplete final column")
+        let fits = [720, 900, 1080, 1440, 2160].allSatisfy { height in
+            stride(from: 25, through: 100, by: 5).allSatisfy { percent in
+                [CGFloat(0), 40].allSatisfy { queue in
+                    let panel = CGFloat(height * percent) / 100
+                    let grid = layout(panel, queue: queue)
+                    let content = panel - 2 * PanelController.margin - HistoryView.toolbarHeight - queue
+                    let remaining = content - grid.frame(at: grid.rows - 1).maxY
+                    return (8..<28).contains(remaining) && grid.cardSize.height > 0
+                }
+            }
+        }
+        check(fits, "every slider step fills the available height with space for focus rings")
     }
 
     static func runCollectionReorderAndUpdateChecks() async throws {

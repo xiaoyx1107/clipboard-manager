@@ -437,7 +437,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
         screen: NSScreen?,
         visibleFrame: NSRect
     ) -> (popoverSize: NSSize, imageDisplaySize: NSSize) {
-        let baseSide = max(220, panelController?.layout.cardSide ?? HistoryView.cardSide)
+        let card = anchorRect.size
         if let item, item.type == .image, let image = imageView?.image {
             let horizontalChrome: CGFloat = 24 // bodyRect inset (6) + image inset (6), both sides
             let verticalChrome = Self.headerHeight + 6 + Self.footerHeight + 2 + 8
@@ -449,10 +449,15 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
                 ? NSSize(width: CGFloat(pixelsWide) / backing, height: CGFloat(pixelsHigh) / backing)
                 : image.size
             if natural.width <= 0 || natural.height <= 0 {
-                natural = NSSize(width: baseSide, height: baseSide)
+                natural = card
             }
 
-            let availableAbove = max(240, visibleFrame.maxY - (anchorRect.maxY + 6) - 12)
+            // A top-row card in a tall panel can reach the menu bar. Allow
+            // the popover to overlap it instead of shrinking below the thumbnail.
+            let availableAbove = visibleFrame.maxY - anchorRect.maxY - 18
+            let preferredHeight = visibleFrame.height * 0.55
+            let availableHeight = availableAbove >= max(240, card.height)
+                ? min(preferredHeight, availableAbove) : preferredHeight
             let maxWindowWidth = max(240, visibleFrame.width - PanelController.margin * 2)
             let maxContentWidth = max(
                 200,
@@ -460,7 +465,7 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
             )
             let maxContentHeight = max(
                 140,
-                min(visibleFrame.height * 0.55, availableAbove - Self.arrowHeight) - verticalChrome
+                availableHeight - Self.arrowHeight - verticalChrome
             )
             let scale = min(1, maxContentWidth / natural.width, maxContentHeight / natural.height)
             let displaySize = NSSize(
@@ -475,14 +480,14 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
                 displaySize
             )
         }
-        // Same square card proportion as the underlying clipboard card (+8 pt halo on each side).
-        let width = (baseSide + 16).rounded()
-        let bodyHeight = (baseSide + 20).rounded()
+        // Follow the selected card, keeping the editor usable on compact displays.
+        let width = min(max(220, card.width) + 16, visibleFrame.width - 2 * PanelController.margin)
+        let bodyHeight = min(max(220, card.height) + 20, visibleFrame.height - Self.arrowHeight - 16)
         return (NSSize(width: width, height: bodyHeight + Self.arrowHeight), .zero)
     }
 
     private func popoverAnchor() -> (anchor: NSRect, screen: NSScreen?, visibleFrame: NSRect) {
-        let baseSide = max(220, panelController?.layout.cardSide ?? HistoryView.cardSide)
+        let card = panelController?.layout.grid.cardSize ?? CGSize(width: HistoryView.cardSide, height: HistoryView.cardSide)
         let anchorRect: NSRect
         if let item,
            let index = viewModel.items.firstIndex(where: { $0.id == item.id }),
@@ -494,12 +499,12 @@ public final class ItemEditorController: NSObject, NSTextViewDelegate {
             anchorRect = NSRect(
                 x: hostFrame.minX + PanelController.margin + HistoryView.inset,
                 y: hostFrame.minY + 18,
-                width: baseSide,
-                height: baseSide
+                width: card.width,
+                height: card.height
             )
         } else {
             let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            anchorRect = NSRect(x: screen.midX - baseSide / 2, y: screen.minY + 40, width: baseSide, height: baseSide)
+            anchorRect = NSRect(x: screen.midX - card.width / 2, y: screen.minY + 40, width: card.width, height: card.height)
         }
 
         let matchedScreen = NSScreen.screens.first { $0.frame.intersects(anchorRect) }

@@ -2,8 +2,7 @@ import AppCore
 import AppStorage
 import SwiftUI
 
-/// Panel content: a centred toolbar over a horizontal strip of square cards. Sizes follow
-/// the reference design: 232 pt cards 24 pt apart, a 59 pt toolbar zone above.
+/// Panel content: a centred toolbar over a horizontally scrolling grid of cards.
 /// UI state lives in HistoryViewModel; this view avoids macro-based property
 /// wrappers so it builds with Command Line Tools.
 public struct HistoryView: View {
@@ -20,6 +19,7 @@ public struct HistoryView: View {
     /// Distance from the panel edge to the first card.
     public static let inset: CGFloat = 24
     public static let spacing: CGFloat = 22
+    /// Reference size where square cards start growing taller than they are wide.
     public static let cardSide: CGFloat = 232
     /// Toolbar zone: search, tabs and the "more" menu, measured from the panel top.
     public static let toolbarHeight: CGFloat = 56
@@ -37,11 +37,6 @@ public struct HistoryView: View {
         self.panelController = panelController
     }
 
-    /// Cards stay 232 pt unless the strip is too short, then they shrink.
-    public static func side(forStripHeight height: CGFloat) -> CGFloat {
-        min(cardSide, max(120, height - 20))
-    }
-
     /// Number of times `body` ran; read by the navigation benchmark.
     @MainActor public static var renderCount = 0
 
@@ -49,7 +44,7 @@ public struct HistoryView: View {
         counted {
             VStack(spacing: 0) {
                 toolbar.frame(height: Self.toolbarHeight)
-                if !stack.isEmpty { stackBar }
+                if !stack.isEmpty { stackBar.padding(.bottom, Self.ringInset) }
                 cardStrip
             }
         }
@@ -537,6 +532,8 @@ public struct HistoryView: View {
 
     // MARK: - Stack bar
 
+    private static let stackBarHeight: CGFloat = 32
+
     private var stackBar: some View {
         let nextShortcut = viewModel.environment.pasteService.isAccessibilityGranted ? "⌘V" : "⌃⇧V"
         return HStack(spacing: 10) {
@@ -561,7 +558,7 @@ public struct HistoryView: View {
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, Self.inset)
-        .padding(.vertical, 6)
+        .frame(height: Self.stackBarHeight)
         .background(Color.orange.opacity(accessibility.increaseContrast ? 0.18 : 0.10))
     }
 
@@ -574,17 +571,18 @@ public struct HistoryView: View {
 
     private var cardStrip: some View {
         GeometryReader { geometry in
-            let side = Self.side(forStripHeight: geometry.size.height)
-            let visibleCards = max(1, Int((geometry.size.width - Self.inset * 2 + Self.spacing) / (side + Self.spacing)))
+            let grid = CardGridLayout(stripSize: geometry.size,
+                                      queueHeight: stack.isEmpty ? 0 : Self.stackBarHeight + Self.ringInset)
+            let row = GridItem(.fixed(grid.cardSize.height), spacing: CardGridLayout.rowSpacing)
             let metrics = panelController.layout.scrollMetrics
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: Self.spacing) {
+                LazyHGrid(rows: Array(repeating: row, count: grid.rows), alignment: .top, spacing: Self.spacing) {
                     ForEach(viewModel.items) { item in
-                        card(item, side: side)
+                        card(item, size: grid.cardSize)
                     }
                 }
-                .overlay(alignment: .leading) {
-                    SelectionRings(selection: viewModel.selection, items: viewModel.items, side: side, theme: theme)
+                .overlay(alignment: .topLeading) {
+                    SelectionRings(selection: viewModel.selection, items: viewModel.items, grid: grid, theme: theme)
                         .allowsHitTesting(false)
                 }
                 .padding(.horizontal, Self.inset)
@@ -596,13 +594,18 @@ public struct HistoryView: View {
             }
             .background(ScrollFollower(
                 selection: viewModel.selection, media: viewModel.media, metrics: metrics,
-                items: viewModel.items, side: side
+                items: viewModel.items, grid: grid
             ))
-            .onChange(of: visibleCards, initial: true) { _, count in
-                panelController.layout.visibleCards = count
-            }
-            .onChange(of: side, initial: true) { _, newSide in
-                panelController.layout.cardSide = newSide
+            .onChange(of: grid, initial: true) { _, newGrid in
+                panelController.layout.grid = newGrid
+                // Wait for the scroll document to acquire the new column widths.
+                DispatchQueue.main.async {
+                    guard panelController.layout.grid == newGrid else { return }
+                    if let index = viewModel.items.firstIndex(where: { $0.id == viewModel.selectedID }) {
+                        metrics.reveal(index: index, grid: newGrid)
+                    }
+                    panelController.itemPopover?.positionPopover(animated: false)
+                }
             }
             .overlay {
                 if viewModel.items.isEmpty {
@@ -649,9 +652,10 @@ public struct HistoryView: View {
         return "复制任意文本、链接、图片或文件后，它会出现在这里。"
     }
 
-    private func card(_ item: ClipItemDTO, side: CGFloat) -> some View {
+    private func card(_ item: ClipItemDTO, size: CGSize) -> some View {
         let shortcut = viewModel.items.prefix(9).firstIndex(where: { $0.id == item.id }).map { $0 + 1 }
         let linkURL = item.type == .link ? (item.plainText ?? item.previewText) : nil
+        let pixels = item.type == .image ? ItemCardView.thumbnailPixels(for: size) : 0
         return ItemCardView(
             item: item,
             selection: viewModel.selection,
@@ -660,7 +664,7 @@ public struct HistoryView: View {
             fileIcon: viewModel.media.fileIconSlot(for: item.id),
             sourceIcon: viewModel.media.sourceIconSlot(forBundleID: item.sourceBundleID),
             favicon: viewModel.media.faviconSlot(forURL: linkURL),
-            side: side,
+            size: size,
             previewFontSize: CGFloat(preferences.cardPreviewFontSize),
             shortcutIndex: shortcut,
             theme: theme,
@@ -676,8 +680,8 @@ public struct HistoryView: View {
         }
         .simultaneousGesture(TapGesture().onEnded { panelController.selectCard(item.id) })
         .contextMenu { cardContextMenu(for: item) }
-        .task(id: "\(item.id.uuidString)-\(preferences.fetchLinkFavicons)") {
-            viewModel.media.requestThumbnail(for: item)
+        .task(id: "\(item.id.uuidString)-\(preferences.fetchLinkFavicons)-\(pixels)") {
+            if pixels > 0 { viewModel.media.requestThumbnail(for: item, pixelLimit: pixels) }
             viewModel.media.requestFavicon(for: item, enabled: preferences.fetchLinkFavicons)
             await viewModel.media.loadFileIcon(for: item)
         }
@@ -809,7 +813,7 @@ private struct ScrollFollower: View {
     let media: MediaLoader
     let metrics: ScrollMetrics
     let items: [ClipItemDTO]
-    let side: CGFloat
+    let grid: CardGridLayout
 
     var body: some View {
         Color.clear
@@ -818,8 +822,7 @@ private struct ScrollFollower: View {
                 let priorIndex = items.firstIndex { $0.id == previous } ?? index
                 media.prefetchThumbnails(in: items, near: index, direction: index < priorIndex ? -1 : 1)
                 if previous != id {
-                    let leading = HistoryView.inset + CGFloat(index) * (side + HistoryView.spacing) - HistoryView.ringInset
-                    metrics.reveal(leading: leading, width: side + 2 * HistoryView.ringInset)
+                    metrics.reveal(index: index, grid: grid)
                     if NSWorkspace.shared.isVoiceOverEnabled {
                         let item = items[index]
                         let summary = String(item.previewText.replacingOccurrences(of: "\n", with: " ").prefix(60))
@@ -840,19 +843,18 @@ private struct ScrollFollower: View {
 private struct SelectionRings: View {
     @ObservedObject var selection: SelectionModel
     let items: [ClipItemDTO]
-    let side: CGFloat
+    let grid: CardGridLayout
     let theme: PanelThemeStyle
 
     private static let ringGap: CGFloat = 3.5
 
     var body: some View {
         let ids = selection.multiSelection.union([selection.selectedID].compactMap { $0 })
-        let stride = side + HistoryView.spacing
-        let ringSize = side + Self.ringGap * 2
         let concentricRadius = theme.cardCornerRadius + Self.ringGap
-        ZStack(alignment: .leading) {
+        ZStack(alignment: .topLeading) {
             ForEach(Array(ids), id: \.self) { id in
                 if let index = items.firstIndex(where: { $0.id == id }) {
+                    let ring = grid.frame(at: index).insetBy(dx: -Self.ringGap, dy: -Self.ringGap)
                     let isPrimary = selection.isSingle(id)
                     let shape = RoundedRectangle(cornerRadius: concentricRadius, style: .continuous)
                     Group {
@@ -878,12 +880,12 @@ private struct SelectionRings: View {
                             : .clear,
                         radius: isPrimary ? theme.selectionGlowRadius : 0
                     )
-                    .frame(width: ringSize, height: ringSize)
-                    .offset(x: CGFloat(index) * stride - Self.ringGap)
+                    .frame(width: ring.width, height: ring.height)
+                    .offset(x: ring.minX, y: ring.minY)
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -948,7 +950,7 @@ private struct KeyboardShortcutsSheet: View {
         ("⌘C / ⇧⌘C", "仅复制 / 仅复制纯文本"),
         ("⇧空格 / ⌘A", "多选或取消 / 全选（⇧⌘A 取消全选）"),
         ("⌫ / ⌘Z", "删除选中项 / 撤销上次删除"),
-        ("← → / Fn+↑↓", "切换卡片 / 按屏翻页"),
+        ("方向键 / Fn+↑↓", "切换卡片 / 按屏翻页"),
         ("⌘F / Tab", "聚焦搜索 / 在搜索与卡片间切换"),
         ("⇧⌘M / ⌘,", "暂停或恢复记录 / 打开设置"),
         ("Esc / ⌘W", "关闭浮窗或面板"),

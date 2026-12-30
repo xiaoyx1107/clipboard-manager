@@ -129,14 +129,20 @@ public final class MediaLoader {
         fileIconSlots = fileIconSlots.filter { ids.contains($0.key) }
     }
 
-    func requestThumbnail(for item: ClipItemDTO) {
+    func requestThumbnail(for item: ClipItemDTO, pixelLimit: Int) {
         guard item.type == .image, let path = item.payloadPath else { return }
+        thumbnailSlot(for: item.id).requestedPixels = pixelLimit
         pendingThumbnails[item.id] = path
         startThumbnails()
     }
 
     func cancelThumbnailRequest(for id: UUID) {
         pendingThumbnails.removeValue(forKey: id)
+        guard let slot = thumbnailSlots[id] else { return }
+        slot.requestedPixels = nil
+        // Keep small thumbnails warm without retaining full-size previews of
+        // every screenshot the user has scrolled past.
+        if slot.decodedPixels > MediaSlot.prefetchPixels { slot.image = nil }
     }
 
     /// Replace the previous lookahead so a jump or direction change gets priority.
@@ -163,25 +169,31 @@ public final class MediaLoader {
             }
             pendingThumbnails.removeValue(forKey: request.id)
             let slot = thumbnailSlot(for: request.id)
-            guard slot.image == nil, !slot.isLoading, !slot.failed else { continue }
+            let limit = slot.requestedPixels ?? MediaSlot.prefetchPixels
+            guard !slot.isLoading, !slot.failed, slot.image == nil || slot.decodedPixels < limit else { continue }
             slot.isLoading = true
             activeThumbnails += 1
             Task { [weak self] in
                 let image = await Task.detached(priority: .userInitiated) {
-                    ThumbnailDecoder.thumbnail(atPath: request.path)
+                    ThumbnailDecoder.thumbnail(atPath: request.path, pixelLimit: limit)
                 }.value
                 guard let self else { return }
                 self.activeThumbnails -= 1
-                if self.thumbnailSlots[request.id] === slot {
-                    if let image {
-                        let size = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
-                        slot.image = NSImage(cgImage: image, size: size)
-                    } else {
-                        slot.failed = true
-                    }
-                    slot.isLoading = false
+                defer { self.startThumbnails() }
+                guard self.thumbnailSlots[request.id] === slot else { return }
+                slot.isLoading = false
+                guard let image else {
+                    slot.failed = true
+                    return
                 }
-                self.startThumbnails()
+                guard slot.requestedPixels != nil || limit == MediaSlot.prefetchPixels else { return }
+                let size = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+                slot.decodedPixels = limit
+                slot.image = NSImage(cgImage: image, size: size)
+                if let requested = slot.requestedPixels, requested > limit {
+                    // A prefetch may have started just before the card appeared.
+                    self.pendingThumbnails[request.id] = request.path
+                }
             }
         }
     }
@@ -230,6 +242,9 @@ public final class MediaLoader {
 @MainActor
 public final class MediaSlot: ObservableObject {
     @Published public var image: NSImage?
+    static let prefetchPixels = 384
+    fileprivate var requestedPixels: Int?
+    fileprivate var decodedPixels = 0
     var sourceHue: CGFloat?
     var faviconStyle: FaviconVisualStyle = .standard
     var isLoading = false
@@ -263,15 +278,14 @@ private extension NSImage {
 }
 
 private enum ThumbnailDecoder {
-    static func thumbnail(atPath path: String) -> CGImage? {
+    static func thumbnail(atPath path: String, pixelLimit: Int) -> CGImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, sourceOptions) else { return nil }
-        // The largest preview is 186 pt wide; 384 pixels covers Retina.
         let options: CFDictionary = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 384,
+            kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
         ] as CFDictionary
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
     }

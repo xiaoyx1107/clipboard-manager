@@ -241,7 +241,7 @@ public struct SettingsView: View {
             Section("剪贴板面板") {
                 VStack(spacing: 14) {
                     panelHeightPreview
-                    Text("面板会从鼠标所在屏幕的底部展开。")
+                    Text("调高面板可查看更多内容，空间足够时卡片会分行显示。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -250,14 +250,18 @@ public struct SettingsView: View {
 
                 LabeledContent("面板高度") {
                     HStack(spacing: 10) {
-                        Slider(value: $settings.panelHeightPercent, in: 25...100, step: 5)
+                        Slider(value: $settings.panelHeightPercent, in: PanelPreferences.heightRange, step: 5)
                             .accessibilityLabel("面板高度")
                             .accessibilityValue("\(Int(settings.panelHeightPercent))%")
                             .frame(width: 190)
                         Text(Int(settings.panelHeightPercent) == 100 ? "全屏" : "\(Int(settings.panelHeightPercent))% 屏幕高度")
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
-                            .frame(width: 100, alignment: .trailing)
+                            .frame(width: 92, alignment: .trailing)
+                        Button("恢复默认") { settings.resetPanelHeight() }
+                            .disabled(settings.panelHeightPercent == PanelPreferences.defaultHeightPercent)
+                            .accessibilityLabel("恢复默认面板高度")
+                            .help("将面板高度恢复为屏幕高度的 \(Int(PanelPreferences.defaultHeightPercent))%")
                     }
                 }
             }
@@ -267,6 +271,13 @@ public struct SettingsView: View {
     private var panelHeightPreview: some View {
         let screenHeight: CGFloat = 230
         let screen = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let display = NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
+        let fraction = settings.panelHeightPercent / 100
+        let margin = PanelController.margin
+        let grid = CardGridLayout(stripSize: CGSize(
+            width: display.width - 2 * margin,
+            height: display.height * fraction - 2 * margin - HistoryView.toolbarHeight
+        ))
         return LinearGradient(colors: [.indigo, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
                 VStack(alignment: .leading, spacing: 10) {
@@ -287,16 +298,47 @@ public struct SettingsView: View {
                 .offset(y: -16)
             }
             .overlay(alignment: .bottom) {
-                miniatureCards
-                    .frame(maxHeight: 53)
-                    .padding(8)
-                    .frame(height: screenHeight * settings.panelHeightPercent / 100, alignment: .top)
+                miniatureGrid(grid, display: display)
+                    .frame(height: screenHeight * fraction)
                     .background(Color(nsColor: preferences.panelAppearance.tint))
             }
             .frame(width: 368, height: screenHeight)
             .clipShape(screen)
             .overlay(screen.strokeBorder(.black.opacity(0.8), lineWidth: 4))
             .accessibilityHidden(true)
+    }
+
+    /// Use the real grid's column offsets and row breakpoints, with sample content only.
+    private func miniatureGrid(_ grid: CardGridLayout, display: CGSize) -> some View {
+        let theme = preferences.panelAppearance.theme
+        let colors = [2, 7, 4, 9, 1, 6].map {
+            theme.headerColor(forHue: CGFloat($0) / 12, increaseContrast: accessibility.increaseContrast)
+        }
+        return Canvas { context, size in
+            let scaleX = size.width / display.width
+            let scaleY = size.height / (display.height * settings.panelHeightPercent / 100)
+            let top = (PanelController.margin + HistoryView.toolbarHeight) * scaleY
+            let toolbar = CGRect(x: size.width / 2 - 30, y: top / 2 - 2, width: 60, height: 4)
+            context.fill(Path(roundedRect: toolbar, cornerRadius: 2), with: .color(.secondary))
+            for index in 0..<(grid.pageSize + grid.rows) {
+                let cell = grid.frame(at: index)
+                let rect = CGRect(x: (PanelController.margin + HistoryView.inset + cell.minX) * scaleX,
+                                  y: top + cell.minY * scaleY,
+                                  width: cell.width * scaleX, height: cell.height * scaleY)
+                let shape = Path(roundedRect: rect, cornerRadius: 4)
+                var card = context
+                card.clip(to: shape)
+                card.fill(shape, with: .style(.background))
+                let header = rect.divided(atDistance: theme.headerHeight * scaleY, from: .minYEdge).slice
+                card.fill(Path(header), with: .color(colors[index % colors.count]))
+                let lineCount = max(1, Int((rect.maxY - header.maxY - 5) / 6))
+                for line in 0..<lineCount {
+                    let width = rect.width * (line == lineCount - 1 ? 0.48 : 0.78)
+                    let bar = CGRect(x: rect.minX + 4, y: header.maxY + 4 + CGFloat(line) * 6, width: width, height: 2.5)
+                    card.fill(Path(roundedRect: bar, cornerRadius: 1.25), with: .style(.tertiary))
+                }
+            }
+        }
     }
 
     private var miniatureCards: some View {

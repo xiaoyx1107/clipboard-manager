@@ -123,9 +123,13 @@ public final class SettingsViewModel: ObservableObject {
     /// Panel height as a percentage of the screen (25–100).
     @Published public var panelHeightPercent: Double {
         didSet {
-            UserDefaults.standard.set(panelHeightPercent, forKey: "panelHeightPercent")
+            environment.preferences.panelHeightPercent = panelHeightPercent
             onPanelHeightChanged?()
         }
+    }
+
+    package func resetPanelHeight() {
+        panelHeightPercent = PanelPreferences.defaultHeightPercent
     }
 
     @Published public var hotkeyLabel: String
@@ -164,8 +168,7 @@ public final class SettingsViewModel: ObservableObject {
         excludedBundleIDs = defaults.string(forKey: "excludedBundleIDs") ?? ""
         ignoreConfidential = defaults.object(forKey: "ignoreConfidential") as? Bool ?? true
         ignoreTransient = defaults.object(forKey: "ignoreTransient") as? Bool ?? true
-        let storedHeight = defaults.double(forKey: "panelHeightPercent")
-        panelHeightPercent = (25...100).contains(storedHeight) ? storedHeight : 30
+        panelHeightPercent = environment.preferences.panelHeightPercent
         hotkeyLabel = HotkeyManager.Hotkey.load().label
         rebuildExcludedApps()
 
